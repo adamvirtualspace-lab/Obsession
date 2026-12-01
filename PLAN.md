@@ -1388,6 +1388,118 @@ The rest of the earlier milestones' "Known limits, for later", in this order:
   view's offset, and the dev hook's `sidebar` / `sbdrag,x`). Checked by mouse
   in a scratch instance: drag, hide, show, the tooltip, and the place kept.
 
+### Milestone 12: A workspace like Obsidian's
+
+Obsession matches Obsidian and ZenNotes on what a note can do; the window
+around the notes is still one note at a time, text buttons and a plain file
+tree. This milestone brings the workspace up to theirs: icons, a polished
+sidebar, a vault switcher, tabs, split views made by dragging tabs, and tabs
+detached into their own windows, every divider resizable. (The user's ideas,
+December 2026, from screenshots of both apps.)
+
+What iced 0.14 gives us (read from its source):
+
+- **`pane_grid`** keeps a tree of splits: `split`, `split_with(target, pane,
+  Region)`, `drop`, `swap`, `resize`, `close`, `maximize`. Its drag-and-drop
+  drops a pane on another pane's centre or one of its edges (`Target::Pane(_,
+  Region::Edge)` splits there) or on the grid's edge, and its dividers resize
+  (`on_resize`). It drags whole panes by their title bar, not tabs, so the
+  layout comes from it and the tab dragging is ours (below).
+- **Several windows:** `iced::daemon` instead of `iced::application`, with
+  `view(window)`, `window::open(Settings)` (a position can be given),
+  `window::position`, `move_to`, `close`, and open/close events. Each window
+  shows its own panes; the vault, store and indexes stay one per app.
+- **Icons:** an icon font (Lucide, ISC licence: the set Obsidian uses) drawn
+  as text, so icons take the theme's colours and sizes and cost a few hundred
+  KB, no new renderer. iced's `svg` feature is the alternative (adds resvg).
+- winit holds the mouse while a button is down on Windows, so a drag that
+  leaves the window still reports where the pointer is and where it was let
+  go: what detaching by dragging needs (to confirm in item 5's first step).
+
+The biggest change is under the hood: `main.rs` assumes one open note
+(`ws.note`, 43 places, and the graph and editor beside it). Tabs replace it
+with views keyed by a tab id, so item 3 goes before 4 and 5. Items 1 and 2
+don't depend on it and go first, as the quickest visible wins.
+
+1. **Icons instead of text buttons.** An `icons.rs` with the Lucide font
+   (only the glyphs used, subset at build time or checked in) and a
+   `tool_icon(glyph, tooltip, message)` button: tooltips carry the words
+   the text buttons had, and keyboard shortcuts in them (as Obsidian's).
+   The toolbar (open folder, settings, search, new note, graph, runs,
+   backlinks), the view modes (Live / Source / Split / Reading as a segmented
+   control like ZenNotes'), the graph's bar and the panel toggle. Size and
+   colours from `theme`; hover and pressed states. Checked: every button
+   still reachable by keyboard and named in its tooltip; screenshots.
+2. **The sidebar, polished, with a vault switcher.**
+   - A slim icon rail on the left (Obsidian's ribbon): files, search,
+     backlinks, graph, crew, runs, settings at the bottom; each opens its
+     view in the sidebar or the main area.
+   - Above the tree: the vault's name as a button that opens the switcher
+     (below), and a row of icon actions: new note, new folder, sort
+     (name / modified), collapse all, reveal the open note.
+   - The tree: file and folder icons, indent guides, note counts on folders
+     (as ZenNotes), the open note highlighted and kept in view, a hover row,
+     drag a note onto a folder to move it (through `move_path`, links
+     fixed), and the right-click menu (rename, new note here, delete to the
+     trash, reveal in Explorer).
+   - Optional sections under the tree, each collapsible: Tags (from the link
+     index, with counts) and Bookmarks (pinned notes, kept in
+     `.obsessed/`).
+   - **Vault switcher:** recent vaults (settings keep a list, not only the
+     last one), each with a coloured initial like both apps; Open folder…,
+     Manage vaults (rename the shown name, remove from the list), and, after
+     item 5, "Open in new window".
+3. **Tabs.** Each pane has a tab strip: the open note's title, a close ×,
+   an italic title for a preview tab (Obsidian opens a note in the current
+   tab until it's edited or pinned). Ctrl+T new tab, Ctrl+W close, Ctrl+Tab
+   / Ctrl+Shift+Tab cycle, middle-click closes, Ctrl+click on a link or in
+   the tree opens in a new tab. Back / forward per tab (history of notes
+   visited). A graph or a function editor is a tab like a note.
+   - Under the hood: `ws.note` becomes `ws.tabs: Vec<Tab { id, note,
+     back, forward }>` with the focused tab's id; every place that means
+     "the open note" asks for the focused tab, and messages from a view
+     carry their tab id (timers already do: `note.id`).
+   - The same note in two tabs shares the store's text; an edit in one is
+     applied to the other (`apply_text`), so they never disagree.
+   - Memory: a tab that isn't on screen keeps its text and history but not
+     its drawn lines (rebuilt when it shows), so twenty tabs cost little.
+   - Restored on restart from `.obsessed/workspace.txt` (tabs, the focused
+     one, and in item 4 the splits).
+4. **Splits made by dragging tabs.** The main area becomes a `pane_grid`;
+   each pane holds tabs. Dragging a tab shows where it would land: over
+   another pane's middle it joins that pane's tabs, near an edge it splits
+   that pane (left, right, top, bottom) with the tab alone in the new half,
+   back on its own strip it reorders. A pane left without tabs closes.
+   Every divider drags to resize (and the sidebars too, as now). The tab
+   drag is ours (a pointer subscription while a tab is held, as the file
+   tree's edge does; a translucent overlay shows the target half), and
+   `pane_grid::State::split_with` / `close` do the layout. Splits nest in
+   any combination, as in both screenshots. Each pane's mode (Live, Source,
+   Reading) is its own; the old Split mode becomes simply two panes on one
+   note.
+5. **Detached windows.** Drag a tab out of the window and let go outside
+   it: a new window opens there with that tab (its own panes and tabs, the
+   same vault). Drag a tab from one window onto another's tab strip or pane
+   to move it back. "Open in new window" in the tab's menu does the same
+   without dragging. Closing a detached window closes its tabs (their
+   notes are saved first); the main window's close ends the app as now.
+   - Under the hood: `iced::daemon`, a `Windows` map from window id to its
+     pane grid; one `App` with the vault, store, indexes and watcher shared
+     by all windows. Popups (search, switcher, menus) open in the window
+     they were asked from.
+   - Risk: moving a window between monitors with different scaling can
+     crash iced when a tool resizes it in one step (see Risks); dragging by
+     hand is fine. Window positions are saved with the workspace.
+
+How each is checked: screenshots with the dev hooks (new ones to open,
+split and detach tabs by message), the mouse in a scratch instance for
+dragging, tests in core for anything that lands in text (workspace file,
+bookmarks), idle at 0 with several windows and tabs open, and memory with
+twenty tabs.
+
+Not in this milestone: themes or a light mode, plugins, a command palette
+(Ctrl+P stays the quick switcher), syncing.
+
 ## Risks
 
 - **iced's editor is not Obsidian's.** Fine for notes and tasks. If it gets in
