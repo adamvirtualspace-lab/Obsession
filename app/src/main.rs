@@ -21,6 +21,7 @@ mod sidebar;
 mod smooth;
 mod status_menu;
 mod switcher;
+mod tabs;
 mod theme;
 mod timer;
 mod watch;
@@ -57,6 +58,8 @@ use pictures::Pictures;
 use sidebar::Tree;
 use status_menu::StatusMenu;
 use switcher::Switcher;
+use tabs::{Tab, TabId, Tabs};
+use obsession_core::workspace::Layout;
 
 pub fn main() -> iced::Result {
     graphics_defaults();
@@ -156,8 +159,32 @@ enum Message {
     CompleteMention(Option<String>),
     /// Run the open graph's out-of-date functions.
     RunGraph,
+    /// A message from the page of the tab with this id (the note's view,
+    /// its graph, its function editor).
+    InTab(TabId, Box<Message>),
+    Tab(tabs::Message),
+    /// Ctrl, Shift or Alt went down or up (Ctrl+click opens in a new tab).
+    Modifiers(keyboard::Modifiers),
     #[cfg(debug_assertions)]
     Dev(dev::Step),
+}
+
+/// Where `App::open_in` opens a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The front tab if it's a preview or empty, else the preview tab, else
+    /// a new preview tab.
+    Auto,
+    /// A new tab, kept (Ctrl+click).
+    NewTab,
+}
+
+/// How a note comes into a tab, for its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    New,
+    Back,
+    Forward,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -178,6 +205,12 @@ enum Shortcut {
     Tab,
     /// Ctrl+C that no text box used: copies a selection made in Reading.
     Copy,
+    NewTab,
+    CloseTab,
+    /// Ctrl+Tab (`true`) or Ctrl+Shift+Tab.
+    CycleTab(bool),
+    /// Alt+← or the mouse's back button (`false`); Alt+→ or forward.
+    History(bool),
 }
 
 struct Workspace {
@@ -186,7 +219,8 @@ struct Workspace {
     vault: Arc<Vault>,
     store: Store,
     tree: Tree,
-    note: Option<Note>,
+    /// The open tabs; the focused one's note is "the open note".
+    tabs: Tabs,
     /// `statuses:` from `_settings.md`, the team default.
     team: Option<Format>,
     /// Who links to whom (empty until `indexed`).
@@ -207,7 +241,8 @@ struct Workspace {
     /// (`.obsessed/views.txt`), written on leaving a graph and on close.
     views: Views,
     /// Undo for what the open note's view changed in other notes (a link
-    /// removed from the graph, a crew card dropped on a task).
+    /// removed from the graph, a crew card dropped on a task). Each tab
+    /// keeps its own (`Tab::elsewhere`) while another is in front.
     elsewhere: Elsewhere,
     /// The crew, by name: cards in the crew folder, and people's folders.
     crew: Vec<Member>,
@@ -324,7 +359,7 @@ pub struct RunResult {
 
 /// The note texts a run reads: every note the index touches.
 fn run_files(ws: &mut Workspace) -> HashMap<String, String> {
-    let open = ws.note.as_ref().map(|n| (n.rel.to_string(), n.text()));
+    let open = ws.tabs.note().map(|n| (n.rel.to_string(), n.text()));
     ws.runs
         .index
         .files()
@@ -461,6 +496,8 @@ struct App {
     find: Option<find::Find>,
     /// Decoded pictures for the note on screen (and recent ones).
     pictures: Pictures,
+    /// Ctrl, Shift, Alt as they are now.
+    modifiers: keyboard::Modifiers,
 }
 
 /// A search index built in the background, handed over once.
@@ -645,6 +682,7 @@ impl App {
             settings: None,
             find: None,
             pictures: Pictures::new(),
+            modifiers: keyboard::Modifiers::default(),
         };
         let scale = window::latest().and_then(window::scale_factor).map(Message::ScaleFactor);
         let start = std::env::args_os()
@@ -664,7 +702,7 @@ impl App {
 
     fn title(&self) -> String {
         match &self.workspace {
-            Some(ws) => match &ws.note {
+            Some(ws) => match ws.tabs.note() {
                 Some(note) => format!("{} – {} – Obsession", note.title(), ws.vault.name()),
                 None => format!("{} – Obsession", ws.vault.name()),
             },
@@ -683,11 +721,11 @@ impl App {
         }
         let graph = self.show_graph && self.graph.is_some();
         let showing = self.mode != Mode::Source && !graph;
-        let near = match &ws.note {
+        let near = match ws.tabs.note() {
             Some(note) if showing => note.pictures_near(),
             _ => Vec::new(),
         };
-        let from = ws.note.as_ref().map(|n| n.rel.to_string());
+        let from = ws.tabs.note().map(|n| n.rel.to_string());
         let mut targets = HashMap::new();
         let mut keys = Vec::new();
         for (target, width) in near {
@@ -765,6 +803,13 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        // A preview tab is kept once its note is edited.
+        if let Some(tab) = self.workspace.as_mut().and_then(|ws| ws.tabs.focused_mut())
+            && tab.preview
+            && tab.note.as_ref().is_some_and(|n| n.unsynced)
+        {
+            tab.preview = false;
+        }
         let task = Task::batch([task, self.want_pictures()]);
         // Split mode: scroll the read-only view to stay level with the editor.
         match self.note_mut().and_then(Note::take_mirror_scroll) {
@@ -814,6 +859,9 @@ impl App {
                 self.scanning = false;
                 // Leaving the old vault, if any.
                 self.save_views();
+                if let Some(old) = &self.workspace {
+                    let _ = old.tabs.layout().save(&old.vault.root);
+                }
                 settings::remember_vault(&vault.root);
                 let store = Store::new(&vault.root);
                 let tree = Tree::new(&vault);
@@ -850,7 +898,7 @@ impl App {
                     vault: Arc::new(vault),
                     store,
                     tree,
-                    note: None,
+                    tabs: Tabs::default(),
                     team: None,
                     links: LinkIndex::default(),
                     indexed: false,
@@ -872,8 +920,12 @@ impl App {
                 }
                 ws.load_crew();
                 self.workspace = Some(ws);
+                self.editor = None;
+                self.picker = None;
+                self.completion = None;
+                let restore = self.restore_tabs();
                 let functions = self.rebuild_index();
-                let index = Task::batch([index, functions]);
+                let index = Task::batch([index, functions, restore]);
                 self.menu = None;
                 self.switcher = None;
                 self.new_note = None;
@@ -891,7 +943,7 @@ impl App {
                 }
                 let mut index = Arc::try_unwrap(index).unwrap_or_else(|shared| (*shared).clone());
                 // The open note may have changed while the vault was read.
-                if let Some(note) = &ws.note {
+                if let Some(note) = ws.tabs.note() {
                     index.update(&note.rel, &note.text());
                 }
                 ws.links = index;
@@ -937,7 +989,7 @@ impl App {
                 ws.search_building = false;
                 ws.search = built.0.lock().ok().and_then(|mut b| b.take());
                 // The open note may hold newer text than the disk.
-                if let (Some(search), Some(note)) = (&mut ws.search, &ws.note) {
+                if let (Some(search), Some(note)) = (&mut ws.search, ws.tabs.note()) {
                     search.update(&note.rel, &note.text());
                 }
                 if let Some(find) = &mut self.find {
@@ -1061,7 +1113,7 @@ impl App {
                 let Some(ws) = &mut self.workspace else {
                     return Task::none();
                 };
-                let Some(note) = &mut ws.note else {
+                let Some(note) = ws.tabs.note_mut() else {
                     return Task::none();
                 };
                 let performed = note.perform(action, ws.team.as_ref());
@@ -1082,7 +1134,7 @@ impl App {
                 let Some(ws) = &mut self.workspace else {
                     return Task::none();
                 };
-                let Some(note) = &mut ws.note else {
+                let Some(note) = ws.tabs.note_mut() else {
                     return Task::none();
                 };
                 note.set_completing(false);
@@ -1157,13 +1209,21 @@ impl App {
             }
             Message::Timer(id, timer) => {
                 let mode = self.mode;
-                let Some(note) = self.note_mut().filter(|n| n.id == id) else {
+                let Some(ws) = &mut self.workspace else {
+                    return Task::none();
+                };
+                let front = ws.tabs.note().is_some_and(|n| n.id == id);
+                // A note in any tab: its timer must land, or the note never
+                // arms another one.
+                let Some(note) = ws.tabs.note_by_id(id) else {
                     return Task::none();
                 };
                 match note.timer_fired(timer) {
                     Err(left) => {
                         Task::perform(timer::after(left), move |()| Message::Timer(id, timer))
                     }
+                    // Its tab went off screen meanwhile, which saved it.
+                    Ok(()) if !front => Task::none(),
                     Ok(()) => match timer {
                         Timer::Preview => {
                             if mode.shows_preview() {
@@ -1261,7 +1321,7 @@ impl App {
                     self.status = Some("A run is going; try again in a moment".into());
                     return Task::none();
                 }
-                let Some(graph) = ws.note.as_ref().map(|n| n.rel.to_string()) else {
+                let Some(graph) = ws.tabs.note().map(|n| n.rel.to_string()) else {
                     return Task::none();
                 };
                 let start: Vec<usize> = ws
@@ -1313,6 +1373,25 @@ impl App {
                 task
             }
             Message::Shortcut(shortcut) => self.shortcut(shortcut),
+            Message::InTab(id, message) => {
+                let Some(ws) = &self.workspace else {
+                    return Task::none();
+                };
+                if ws.tabs.focused == Some(id) {
+                    return self.handle(*message);
+                }
+                // Late, from a tab that has gone behind or closed: only
+                // what's still the same everywhere counts.
+                match *message {
+                    Message::Live(live::Message::MouseUp) => self.handle(*message),
+                    _ => Task::none(),
+                }
+            }
+            Message::Tab(message) => self.tab_message(message),
+            Message::Modifiers(modifiers) => {
+                self.modifiers = modifiers;
+                Task::none()
+            }
             Message::Switcher(message) => self.switcher_message(message),
             Message::CloseRequested(id) => {
                 self.save_blocking();
@@ -1322,6 +1401,23 @@ impl App {
             Message::Dev(dev::Step::Later(message)) => self.update(*message),
             #[cfg(debug_assertions)]
             Message::Dev(dev::Step::Follow(uri)) => self.follow_link(&uri),
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::Open(rel, new_tab)) => {
+                self.open_in(rel.into_boxed_str(), if new_tab { Target::NewTab } else { Target::Auto }, None)
+            }
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::SelectTab(index)) => {
+                let Some(ws) = &self.workspace else {
+                    return Task::none();
+                };
+                // `usize::MAX`: keep the front tab (as a double-click does).
+                let id = if index == usize::MAX { ws.tabs.focused } else { ws.tabs.list.get(index).map(|t| t.id) };
+                match id {
+                    Some(id) if index == usize::MAX => self.tab_message(tabs::Message::Keep(id)),
+                    Some(id) => self.tab_message(tabs::Message::Select(id)),
+                    None => Task::none(),
+                }
+            }
             #[cfg(debug_assertions)]
             Message::Dev(dev::Step::UndoRun) => match self.workspace.as_ref().and_then(|ws| ws.runs.undoable()) {
                 Some(id) => self.undo_run(id),
@@ -1341,12 +1437,21 @@ impl App {
                 }
             }
             #[cfg(debug_assertions)]
-            Message::Dev(step) => dev::update(step),
+            Message::Dev(step) => {
+                // Quitting after a screenshot: keep the tabs, as closing does.
+                if matches!(step, dev::Step::Shot(_))
+                    && std::env::var_os("OBSESSION_DEV_EXIT").is_some()
+                    && let Some(ws) = &self.workspace
+                {
+                    let _ = ws.tabs.layout().save(&ws.vault.root);
+                }
+                dev::update(step)
+            }
         }
     }
 
     fn note_mut(&mut self) -> Option<&mut Note> {
-        self.workspace.as_mut()?.note.as_mut()
+        self.workspace.as_mut()?.tabs.note_mut()
     }
 
     fn set_mode(&mut self, mode: Mode) -> Task<Message> {
@@ -1391,7 +1496,7 @@ impl App {
 
     /// The open note's text, fingerprinted for `ws.elsewhere`.
     fn open_fingerprint(&self) -> Option<u64> {
-        Some(history::fingerprint(&self.workspace.as_ref()?.note.as_ref()?.text()))
+        Some(history::fingerprint(&self.workspace.as_ref()?.tabs.note()?.text()))
     }
 
     /// Undoes (or redoes) the open note's own last edit.
@@ -1524,8 +1629,8 @@ impl App {
                 };
                 // Start in the open note's folder.
                 let folder = ws
-                    .note
-                    .as_ref()
+                    .tabs
+                    .note()
                     .and_then(|n| n.rel.rsplit_once('/').map(|(dir, _)| dir))
                     .unwrap_or("");
                 self.new_note = Some(NewNote::new(folder));
@@ -1539,7 +1644,7 @@ impl App {
                 self.set_mode(self.mode.next())
             }
             Shortcut::Rename => {
-                match self.workspace.as_ref().and_then(|ws| ws.note.as_ref()).map(|n| n.rel.clone()) {
+                match self.workspace.as_ref().and_then(|ws| ws.tabs.note()).map(|n| n.rel.clone()) {
                     Some(rel) => self.start_rename(&rel),
                     None => Task::none(),
                 }
@@ -1548,7 +1653,7 @@ impl App {
             Shortcut::Redo => self.undo(true),
             Shortcut::Save => self.save_now(),
             Shortcut::OpenFolder => self.update(Message::PickFolder),
-            Shortcut::Copy => match self.workspace.as_ref().and_then(|ws| ws.note.as_ref()).and_then(Note::selection_text) {
+            Shortcut::Copy => match self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(Note::selection_text) {
                 Some(text) => iced::clipboard::write(text),
                 None => Task::none(),
             },
@@ -1558,6 +1663,16 @@ impl App {
                 }
                 Task::none()
             }
+            Shortcut::NewTab => self.new_tab(),
+            Shortcut::CloseTab => match self.workspace.as_ref().and_then(|ws| ws.tabs.focused) {
+                Some(id) => self.close_tab(id),
+                None => Task::none(),
+            },
+            Shortcut::CycleTab(forward) => match self.workspace.as_ref().and_then(|ws| ws.tabs.cycle(if forward { 1 } else { -1 })) {
+                Some(id) => self.focus_tab(id),
+                None => Task::none(),
+            },
+            Shortcut::History(forward) => self.go_back(forward),
             Shortcut::Up | Shortcut::Down | Shortcut::Tab => Task::none(),
         }
     }
@@ -1779,7 +1894,7 @@ impl App {
             self.graph = None;
             return;
         };
-        let Some(note) = ws.note.as_ref().filter(|n| nodes::is_graph(&n.rel)) else {
+        let Some(note) = ws.tabs.note().filter(|n| nodes::is_graph(&n.rel)) else {
             self.graph = None;
             return;
         };
@@ -1845,7 +1960,7 @@ impl App {
         let (name, origin, context) = (editor.name.clone(), editor.origin, editor.context.clone());
         let was = editor.block.as_ref().map(|b| (b.open, b.close));
         let Some(ws) = &mut self.workspace else { return };
-        let Some(note) = ws.note.as_ref().filter(|n| nodes::is_graph(&n.rel)) else {
+        let Some(note) = ws.tabs.note().filter(|n| nodes::is_graph(&n.rel)) else {
             self.editor = None;
             return;
         };
@@ -1972,7 +2087,7 @@ impl App {
     fn function_view_key(&self, editor: &Editor) -> Option<String> {
         let file = match editor.origin {
             Origin::Saved => func::SAVED.to_owned(),
-            Origin::Local => self.workspace.as_ref()?.note.as_ref()?.rel.to_string(),
+            Origin::Local => self.workspace.as_ref()?.tabs.note()?.rel.to_string(),
         };
         Some(views::function_key(&file, &editor.name))
     }
@@ -2099,7 +2214,7 @@ impl App {
             self.status = Some(format!("⚠ {why}"));
             return Task::none();
         }
-        let Some(open) = self.workspace.as_ref().and_then(|ws| ws.note.as_ref()).map(|n| (n.rel.to_string(), n.text())) else {
+        let Some(open) = self.workspace.as_ref().and_then(|ws| ws.tabs.note()).map(|n| (n.rel.to_string(), n.text())) else {
             return Task::none();
         };
         let (open_rel, open_text) = open;
@@ -2159,7 +2274,7 @@ impl App {
 
     /// The wire at `line` of the open graph.
     fn graph_wire(&self, line: usize) -> Option<nodes::Wire> {
-        let note = self.workspace.as_ref()?.note.as_ref()?;
+        let note = self.workspace.as_ref()?.tabs.note()?;
         nodes::parse(&note.text()).wires.into_iter().find(|w| w.line == line)
     }
 
@@ -2362,7 +2477,7 @@ impl App {
                     true,
                 );
                 // The wire's line now (a link wire just got one).
-                let line = self.workspace.as_ref().and_then(|ws| ws.note.as_ref()).and_then(|note| {
+                let line = self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(|note| {
                     nodes::parse(&note.text())
                         .wires
                         .into_iter()
@@ -2414,7 +2529,7 @@ impl App {
                 // to `.obsessed/views.txt` when you leave the graph.
                 graph.saved_view = Some(view);
                 if let Some(ws) = &mut self.workspace
-                    && let Some(note) = &ws.note
+                    && let Some(note) = ws.tabs.note()
                 {
                     let key = views::graph_key(&note.rel);
                     ws.views.set(&key, view);
@@ -2628,15 +2743,84 @@ impl App {
         }
     }
 
-    /// Opens a note: saves the current one first, then reads the new one
-    /// through the store (from RAM if it was read before).
+    /// Opens a note the usual way (a click in the tree, the switcher, a
+    /// link): Ctrl held opens it in a new tab.
     fn open(&mut self, rel: Box<str>) -> Task<Message> {
-        if self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.note.as_ref())
-            .is_some_and(|n| n.rel == rel)
-        {
+        self.open_at(rel, None)
+    }
+
+    /// Opens a note in a tab (see `Target`): saves the front note first,
+    /// then reads the new one through the store (from RAM if it was read
+    /// before).
+    fn open_in(&mut self, rel: Box<str>, target: Target, jump: Option<Jump>) -> Task<Message> {
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        let front = ws.tabs.focused();
+        if target == Target::Auto && front.and_then(Tab::rel) == Some(&*rel) {
+            return self.jump(&rel, jump);
+        }
+        let tab = match target {
+            Target::NewTab => {
+                let id = ws.tabs.add();
+                if let Some(tab) = ws.tabs.get_mut(id) {
+                    tab.preview = false;
+                }
+                id
+            }
+            Target::Auto => match front {
+                // A preview or empty tab in front takes it.
+                Some(t) if t.preview || t.note.is_none() => t.id,
+                // Else the preview tab, wherever it is, or a new one.
+                _ => match ws.tabs.list.iter().find(|t| t.preview) {
+                    Some(t) => t.id,
+                    None => ws.tabs.add(),
+                },
+            },
+        };
+        if ws.tabs.get(tab).and_then(Tab::rel) == Some(&*rel) {
+            // The preview tab already shows it.
+            let focus = self.focus_tab(tab);
+            return Task::batch([focus, self.jump(&rel, jump)]);
+        }
+        // Its old note isn't drawn again just to be replaced.
+        let save = self.bring_forward(tab);
+        let load = self.load_in_front(rel.clone(), Visit::New);
+        let place = match jump {
+            Some(_) => self.jump(&rel, jump),
+            None => scroll_top(),
+        };
+        Task::batch([save, load, place])
+    }
+
+    /// Makes `id` the front tab for a note about to load into it: like
+    /// `focus_tab`, but what it showed isn't drawn again (nor its graph,
+    /// editor or undo for other notes brought back).
+    fn bring_forward(&mut self, id: TabId) -> Task<Message> {
+        let Some(ws) = &self.workspace else {
+            return Task::none();
+        };
+        if ws.tabs.focused == Some(id) {
+            return Task::none();
+        }
+        let save = self.save_now();
+        self.save_views();
+        self.leave_tab();
+        if let Some(ws) = &mut self.workspace {
+            ws.tabs.focused = Some(id);
+            ws.elsewhere = Elsewhere::default();
+            if let Some(tab) = ws.tabs.focused_mut() {
+                tab.editor = None;
+                tab.elsewhere = Elsewhere::default();
+            }
+        }
+        save
+    }
+
+    /// Reads a note into the front tab, in place of what it showed (which
+    /// goes onto its history as `visit` says).
+    fn load_in_front(&mut self, rel: Box<str>, visit: Visit) -> Task<Message> {
+        if self.workspace.as_ref().and_then(|ws| ws.tabs.note()).is_some_and(|n| n.rel == rel) {
             return Task::none();
         }
         let save = self.save_now();
@@ -2653,21 +2837,40 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return save;
         };
-        if let Some(old) = ws.note.take() {
-            ws.store.unpin(&old.rel);
+        if ws.tabs.focused().is_none() {
+            return save;
         }
-        // Its undo steps belong to the note that was open.
-        ws.elsewhere.clear();
         match ws.store.pin(&rel).and_then(|()| ws.store.get(&rel).map(str::to_owned)) {
             Ok(text) => {
                 ws.tree.reveal(&ws.vault, &rel);
                 let note = Note::new(id, rel, &text, mode, ws.team.as_ref());
                 self.status = note.warnings.first().cloned();
-                ws.note = Some(note);
+                let tab = ws.tabs.focused_mut().expect("checked above");
+                match visit {
+                    Visit::New => {
+                        tab.leave(false);
+                        tab.forward.clear();
+                    }
+                    Visit::Back => tab.leave(true),
+                    Visit::Forward => tab.leave(false),
+                }
+                if let Some(old) = tab.note.replace(note) {
+                    ws.store.unpin(&old.rel);
+                }
+                // Its undo steps belong to the note that was open.
+                ws.elsewhere.clear();
                 self.menu = None;
             }
             Err(error) => {
                 self.status = Some(format!("Couldn't open {rel}: {error}"));
+                // The tab keeps what it showed: draw it again.
+                if let Some(ws) = &mut self.workspace
+                    && let Some(tab) = ws.tabs.focused_mut()
+                {
+                    tab.show_graph = self.show_graph;
+                }
+                let show = self.show_tab();
+                return Task::batch([save, show]);
             }
         }
         self.refresh_links();
@@ -2679,13 +2882,219 @@ impl App {
         save
     }
 
+    /// Brings a tab to the front: the front one saves and goes behind
+    /// (`leave_tab`), this one is drawn again (`show_tab`).
+    fn focus_tab(&mut self, id: TabId) -> Task<Message> {
+        let Some(ws) = &self.workspace else {
+            return Task::none();
+        };
+        if ws.tabs.focused == Some(id) || ws.tabs.get(id).is_none() {
+            return Task::none();
+        }
+        let save = self.save_now();
+        self.save_views();
+        self.leave_tab();
+        if let Some(ws) = &mut self.workspace {
+            ws.tabs.focused = Some(id);
+        }
+        Task::batch([save, self.show_tab()])
+    }
+
+    /// The front tab goes behind: its graph's state, function editor and
+    /// undo for other notes are kept on it, its note parked (nothing drawn
+    /// kept). Popups that belong to it close. Call `save_now` first.
+    fn leave_tab(&mut self) {
+        self.picker = None;
+        self.completion = None;
+        self.menu = None;
+        self.assigning = None;
+        self.unlinking = None;
+        self.graph = None;
+        let editor = self.editor.take();
+        let show_graph = self.show_graph;
+        let Some(ws) = &mut self.workspace else { return };
+        let elsewhere = std::mem::take(&mut ws.elsewhere);
+        if let Some(tab) = ws.tabs.focused_mut() {
+            tab.editor = editor;
+            tab.show_graph = show_graph;
+            tab.elsewhere = elsewhere;
+            if let Some(note) = &mut tab.note {
+                note.set_completing(false);
+                note.park();
+            }
+        }
+    }
+
+    /// The focused tab comes to the front: its note drawn again (at the
+    /// scroll it had), its graph rebuilt, its editor and undo put back.
+    fn show_tab(&mut self) -> Task<Message> {
+        let mode = self.mode;
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        let mut scroll = None;
+        let mut focus = false;
+        if let Some(tab) = ws.tabs.focused_mut() {
+            self.editor = tab.editor.take();
+            self.show_graph = tab.show_graph;
+            ws.elsewhere = std::mem::take(&mut tab.elsewhere);
+            if let Some(note) = &mut tab.note {
+                scroll = note.unpark(mode);
+                focus = mode == Mode::Live && note.is_live_editing();
+                let rel = note.rel.clone();
+                ws.tree.reveal(&ws.vault, &rel);
+            }
+        }
+        // A graph comes back at the view it was left at.
+        self.graph_fit += 1;
+        self.refresh_links();
+        self.rebuild_graph();
+        let scroll = match scroll {
+            Some(y) => operation::scroll_to(live::scroll_id(), iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
+            None => Task::none(),
+        };
+        let focus = if focus { operation::focus(live::editor_id()) } else { Task::none() };
+        Task::batch([scroll, focus])
+    }
+
+    /// Closes a tab (saving its note first); the one after it (or before)
+    /// comes to the front if it was in front.
+    fn close_tab(&mut self, id: TabId) -> Task<Message> {
+        let Some(ws) = &self.workspace else {
+            return Task::none();
+        };
+        if ws.tabs.get(id).is_none() {
+            return Task::none();
+        }
+        let front = ws.tabs.focused == Some(id);
+        let save = if front {
+            let save = self.save_now();
+            self.save_views();
+            self.leave_tab();
+            save
+        } else {
+            Task::none()
+        };
+        let Some(ws) = &mut self.workspace else {
+            return save;
+        };
+        let next = if front { ws.tabs.neighbour(id) } else { ws.tabs.focused };
+        if let Some(tab) = ws.tabs.remove(id)
+            && let Some(note) = tab.note
+        {
+            ws.store.unpin(&note.rel);
+        }
+        if !front {
+            return save;
+        }
+        ws.tabs.focused = next;
+        Task::batch([save, self.show_tab()])
+    }
+
+    /// A new empty tab after the front one, in front.
+    fn new_tab(&mut self) -> Task<Message> {
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        let id = ws.tabs.add();
+        self.focus_tab(id)
+    }
+
+    /// Back (or forward) in the front tab's history.
+    fn go_back(&mut self, forward: bool) -> Task<Message> {
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        let Some(tab) = ws.tabs.focused_mut() else {
+            return Task::none();
+        };
+        // Notes gone since are skipped.
+        loop {
+            let rel = if forward {
+                (!tab.forward.is_empty()).then(|| tab.forward.remove(0))
+            } else {
+                tab.back.pop()
+            };
+            let Some(rel) = rel else {
+                return Task::none();
+            };
+            if ws.vault.note(&rel).is_some() {
+                let load = self.load_in_front(rel, if forward { Visit::Forward } else { Visit::Back });
+                return Task::batch([load, scroll_top()]);
+            }
+        }
+    }
+
+    /// A message from the tab strip.
+    fn tab_message(&mut self, message: tabs::Message) -> Task<Message> {
+        match message {
+            tabs::Message::Select(id) => self.focus_tab(id),
+            tabs::Message::Close(id) => self.close_tab(id),
+            tabs::Message::Keep(id) => {
+                if let Some(tab) = self.workspace.as_mut().and_then(|ws| ws.tabs.get_mut(id)) {
+                    tab.preview = false;
+                }
+                self.focus_tab(id)
+            }
+            tabs::Message::Hover(id, on) => {
+                if let Some(ws) = &mut self.workspace {
+                    if on {
+                        ws.tabs.hovered = Some(id);
+                    } else if ws.tabs.hovered == Some(id) {
+                        ws.tabs.hovered = None;
+                    }
+                }
+                Task::none()
+            }
+            tabs::Message::New => self.new_tab(),
+            tabs::Message::Back => self.go_back(false),
+            tabs::Message::Forward => self.go_back(true),
+        }
+    }
+
+    /// Opens the tabs saved in `.obsessed/workspace.txt` (notes gone since
+    /// leave them empty), each parked but the focused one.
+    fn restore_tabs(&mut self) -> Task<Message> {
+        let mode = self.mode;
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        let mut layout = Layout::load(&ws.vault.root);
+        layout.retain_existing(|rel| ws.vault.note(rel).is_some());
+        let ids = ws.tabs.restore(&layout);
+        for (id, entry) in ids.iter().zip(&layout.tabs) {
+            let Some(rel) = &entry.rel else { continue };
+            let Ok(text) = ws.store.pin(rel).and_then(|()| ws.store.get(rel).map(str::to_owned)) else { continue };
+            self.next_note_id += 1;
+            let mut note = Note::new(self.next_note_id, rel.as_str().into(), &text, mode, ws.team.as_ref());
+            note.park();
+            if let Some(tab) = ws.tabs.get_mut(*id) {
+                tab.note = Some(note);
+            }
+        }
+        ws.tabs.focused = ids.get(layout.focus).copied();
+        if let Some(note) = ws.tabs.note()
+            && nodes::is_graph(&note.rel)
+        {
+            self.show_graph = true;
+        }
+        self.show_tab()
+    }
+
     /// Opens a note and shows a line or a `#heading`/`^block` in it.
+    /// Ctrl held opens it in a new tab.
     fn open_at(&mut self, rel: Box<str>, jump: Option<Jump>) -> Task<Message> {
-        let task = self.open(rel.clone());
+        let target = if self.modifiers.command() { Target::NewTab } else { Target::Auto };
+        self.open_in(rel, target, jump)
+    }
+
+    /// Shows a line or section of the open note, if it's `rel`.
+    fn jump(&mut self, rel: &str, jump: Option<Jump>) -> Task<Message> {
+        let task = Task::none();
         let Some(jump) = jump else {
             return task;
         };
-        let Some(note) = self.note_mut().filter(|n| n.rel == rel) else {
+        let Some(note) = self.note_mut().filter(|n| &*n.rel == rel) else {
             return task;
         };
         let line = match &jump {
@@ -2708,7 +3117,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        let Some(note) = &mut ws.note else {
+        let Some(note) = ws.tabs.note_mut() else {
             ws.backlinks.clear();
             return;
         };
@@ -2736,7 +3145,7 @@ impl App {
     /// search is built, if the ones shown are for another note.
     fn refresh_unlinked(&mut self) {
         let Some(ws) = &mut self.workspace else { return };
-        let (Some(note), Some(search)) = (&ws.note, &ws.search) else { return };
+        let (Some(note), Some(search)) = (ws.tabs.note(), &ws.search) else { return };
         if !ws.backlinks.unlinked_stale(&note.rel) {
             return;
         }
@@ -2844,10 +3253,14 @@ impl App {
         for file in &files {
             self.pictures.forget(file);
         }
-        if let Some(note) = &mut ws.note
-            && let Some(new) = vault::moved(&note.rel, from, to)
-        {
-            note.rel = new.into();
+        // Every tab on what moved, and their histories.
+        for tab in &mut ws.tabs.list {
+            if let Some(note) = &mut tab.note
+                && let Some(new) = vault::moved(&note.rel, from, to)
+            {
+                note.rel = new.into();
+            }
+            tab.moved(&|rel| vault::moved(rel, from, to));
         }
         ws.tree.rename(from, to);
         let crew_to = vault::moved(&ws.crew_folder, from, to).filter(|_| folder);
@@ -2877,9 +3290,7 @@ impl App {
             if let Some(search) = &mut ws.search {
                 search.update(&now, &new_text);
             }
-            if let Some(note) = &mut ws.note
-                && *note.rel == *now
-            {
+            for note in ws.tabs.notes_on(&now) {
                 note.replace_text(&new_text);
             }
             notes_changed += 1;
@@ -2955,7 +3366,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Task::none();
         };
-        let Some(note) = &mut ws.note else {
+        let Some(note) = ws.tabs.note_mut() else {
             return Task::none();
         };
         let mut changed = None;
@@ -2972,16 +3383,29 @@ impl App {
             if ws.store.get(&note.rel).ok() != Some(text.as_str()) {
                 changed = Some(note.rel.to_string());
             }
-            ws.store.set(&note.rel, text);
+            let rel = note.rel.clone();
+            ws.store.set(&rel, text.clone());
             note.unsynced = false;
-            if &*note.rel == SETTINGS_NOTE {
+            // The same note in other tabs takes the text too, so they
+            // never disagree.
+            let focused = ws.tabs.focused;
+            for tab in ws.tabs.list.iter_mut().filter(|t| Some(t.id) != focused) {
+                if let Some(other) = &mut tab.note
+                    && other.rel == rel
+                    && other.text() != text
+                {
+                    other.replace_text(&text);
+                    other.analyze(&text);
+                }
+            }
+            if &*rel == SETTINGS_NOTE {
                 ws.load_team();
-                if let Some(note) = &mut ws.note {
+                for note in ws.tabs.notes_mut() {
                     note.refresh_format(ws.team.as_ref());
                 }
             }
         }
-        let Some(note) = &ws.note else {
+        let Some(note) = ws.tabs.note() else {
             return Task::none();
         };
         let save = match ws.store.take_save(&note.rel) {
@@ -3232,14 +3656,20 @@ impl App {
             return Task::none();
         };
         let mut timers = Task::none();
-        if let Some(note) = &mut ws.note
-            && &*note.rel == rel
-        {
-            let id = note.id;
-            let t = note.apply_text(text);
+        // Every tab on it: the front one as an edit (undoable, its timers
+        // run), the others just take the text.
+        let focused = ws.tabs.focused;
+        for tab in &mut ws.tabs.list {
+            let front = Some(tab.id) == focused;
+            let Some(note) = tab.note.as_mut().filter(|n| &*n.rel == rel) else { continue };
+            if front {
+                let id = note.id;
+                timers = start_timers(id, note.apply_text(text));
+            } else {
+                note.replace_text(text);
+            }
             note.unsynced = false;
             note.analyze(text);
-            timers = start_timers(id, t);
         }
         ws.links.update(rel, text);
         if let Some(search) = &mut ws.search { search.update(rel, text); }
@@ -3254,7 +3684,7 @@ impl App {
     /// The current text of a note (the open note's editor, or the store).
     fn current_text(&mut self, rel: &str) -> Option<String> {
         let ws = self.workspace.as_mut()?;
-        match &ws.note {
+        match ws.tabs.note() {
             Some(note) if &*note.rel == rel => Some(note.text()),
             _ => ws.store.get(rel).ok().map(str::to_owned),
         }
@@ -3451,9 +3881,7 @@ impl App {
                     let text = ws.store.get(&rel).map(str::to_owned).unwrap_or_default();
                     ws.links.update(&rel, &text);
                     if let Some(search) = &mut ws.search { search.update(&rel, &text); }
-                    if let Some(note) = &mut ws.note
-                        && *note.rel == *rel
-                    {
+                    for note in ws.tabs.notes_on(&rel) {
                         if note.unsynced {
                             ws.outside.warnings.push(format!(
                                 "⚠ {} changed in another app; your unsaved edits here will be saved over it",
@@ -3626,7 +4054,8 @@ impl App {
     /// Used when closing: write on this thread so nothing is lost.
     fn save_blocking(&mut self) {
         let Some(ws) = &mut self.workspace else { return };
-        if let Some(note) = &mut ws.note {
+        let _ = ws.tabs.layout().save(&ws.vault.root);
+        if let Some(note) = ws.tabs.note_mut() {
             if note.unsynced {
                 ws.store.set(&note.rel, note.text());
                 note.unsynced = false;
@@ -3660,7 +4089,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Task::none();
         };
-        let Some(note) = &mut ws.note else {
+        let Some(note) = ws.tabs.note_mut() else {
             return Task::none();
         };
         let outcome = note.live_message(message, ws.team.as_ref());
@@ -3882,8 +4311,8 @@ impl App {
                 ws.crew_folder = folder.clone();
                 ws.team = status::Format::from_statuses(statuses.clone());
                 ws.load_crew();
-                // The open note's statuses follow, unless it has its own.
-                if let Some(note) = &mut ws.note {
+                // The open notes' statuses follow, unless they have their own.
+                for note in ws.tabs.notes_mut() {
                     note.refresh_format(ws.team.as_ref());
                 }
                 let n = ws.crew.len();
@@ -4106,7 +4535,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Task::none();
         };
-        let open_rel = ws.note.as_ref().map(|n| n.rel.to_string());
+        let open_rel = ws.tabs.note().map(|n| n.rel.to_string());
         let files: Vec<history::Change> = files.into_iter().filter(|f| Some(&f.rel) != open_rel.as_ref()).collect();
         let puts: Vec<(String, String)> = files.iter().map(|f| (f.rel.clone(), f.after.clone())).collect();
         if let Some(open) = open {
@@ -4217,7 +4646,7 @@ impl App {
     /// partly typed name.
     fn update_completion(&mut self) {
         let Some(ws) = &mut self.workspace else { return };
-        let Some(note) = &mut ws.note else { return };
+        let Some(note) = ws.tabs.note_mut() else { return };
         let matches: Vec<(String, String, String)> = match note.mention_prefix() {
             Some(typed) => {
                 let t = typed.to_lowercase();
@@ -4279,7 +4708,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Task::none();
         };
-        let from = ws.note.as_ref().map(|n| n.rel.clone());
+        let from = ws.tabs.note().map(|n| n.rel.clone());
         let jump = sub.map(Jump::Section);
         if target.is_empty() {
             // `[[#heading]]`: this note.
@@ -4359,7 +4788,7 @@ impl App {
             .map_or_else(Subscription::none, |ws| watch::watch(ws.vault.root.clone()).map(Message::Fs));
         // Only while a selection is dragged: the pointer anywhere in the
         // window, for scrolling at the page's edges.
-        let dragging = self.workspace.as_ref().and_then(|ws| ws.note.as_ref()).is_some_and(Note::live_dragging);
+        let dragging = self.workspace.as_ref().and_then(|ws| ws.tabs.note()).is_some_and(Note::live_dragging);
         let pointer = if dragging {
             event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
@@ -4392,6 +4821,17 @@ impl App {
             }),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Modifiers(m)),
+                // The mouse's own back and forward buttons.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+                    Some(Message::Shortcut(Shortcut::History(false)))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+                    Some(Message::Shortcut(Shortcut::History(true)))
+                }
+                _ => None,
+            }),
+            event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                     Some(Message::Live(live::Message::MouseUp))
                 }
@@ -4406,7 +4846,7 @@ impl App {
             Some(ws) => {
                 let sidebar = container(
                     ws.tree
-                        .view(&ws.vault, ws.note.as_ref().map(|n| &*n.rel), if self.show_sidebar { self.sidebar_width } else { 0.0 })
+                        .view(&ws.vault, ws.tabs.note().map(|n| &*n.rel), if self.show_sidebar { self.sidebar_width } else { 0.0 })
                         .map(Message::Sidebar),
                 )
                 .style(theme::panel)
@@ -4443,7 +4883,7 @@ impl App {
                     .into()
                 };
 
-                let body: Element<'_, Message> = match &ws.note {
+                let body: Element<'_, Message> = match ws.tabs.note() {
                     None => container(
                         text("Pick a note on the left, or press Ctrl+P.")
                             .color(theme::MUTED),
@@ -4497,6 +4937,11 @@ impl App {
                     }
                 };
 
+                // What the page sends is tagged with its tab.
+                let body = match ws.tabs.focused {
+                    Some(id) => body.map(move |m| Message::InTab(id, Box::new(m))),
+                    None => body,
+                };
                 let page = container(body).style(theme::page).width(Fill).height(Fill);
                 // `@name` suggestions, at the bottom of the page.
                 let page: Element<'_, Message> = match &self.completion {
@@ -4534,6 +4979,8 @@ impl App {
                     // widget tree (and its focus) when suggestions appear.
                     _ => stack![page].into(),
                 };
+                // The tab strip, always there above the page.
+                let page = column![ws.tabs.view().map(Message::Tab), page];
                 // Hidden, the tree and its edge stay in the layout at no
                 // width (their own widths are 0): the same widgets in the
                 // same places, so the page keeps its scroll and focus. (A
@@ -4544,7 +4991,7 @@ impl App {
                 let mut middle = row![sidebar, edge, page].height(Fill);
                 if ws.runs.show {
                     middle = middle.push(rule::vertical(1)).push(ws.runs.view().map(Message::Runs));
-                } else if self.show_backlinks && ws.note.is_some() && !(self.editor.is_some() && self.show_graph) {
+                } else if self.show_backlinks && ws.tabs.note().is_some() && !(self.editor.is_some() && self.show_graph) {
                     middle = middle.push(rule::vertical(1)).push(
                         ws.backlinks
                             .view(ws.indexed, ws.search_building && ws.backlinks.want_unlinked)
@@ -4557,7 +5004,7 @@ impl App {
 
         if let (Some(menu), Some(note)) = (
             &self.menu,
-            self.workspace.as_ref().and_then(|ws| ws.note.as_ref()),
+            self.workspace.as_ref().and_then(|ws| ws.tabs.note()),
         ) {
             return stack![main, menu.view(&note.format, self.window).map(Message::StatusMenu)]
                 .into();
@@ -4686,8 +5133,8 @@ impl App {
                 .style(theme::tool(self.mode == mode))
         };
         let path = ws
-            .note
-            .as_ref()
+            .tabs
+            .note()
             .map_or(String::new(), |n| n.rel.trim_end_matches(".md").to_owned());
 
         container(
@@ -4744,12 +5191,12 @@ impl App {
     }
 
     fn view_status<'a>(&'a self, ws: &'a Workspace) -> Element<'a, Message> {
-        let saved = match &ws.note {
+        let saved = match ws.tabs.note() {
             Some(note) if note.unsynced || ws.store.is_dirty(&note.rel) => "Editing…",
             Some(_) => "Saved",
             None => "",
         };
-        let statuses = match &ws.note {
+        let statuses = match ws.tabs.note() {
             Some(note) => {
                 let source = match note.source {
                     Source::Note => "this note",
@@ -4773,7 +5220,7 @@ impl App {
         );
         let message = self.status.as_deref().unwrap_or("Ctrl+N new · Ctrl+P find · Ctrl+Shift+F search · Ctrl+E view · Ctrl+O open");
         // On a crew card: their open mentions across the vault.
-        let person = ws.note.as_ref().filter(|n| crew::is_card(&n.rel, &ws.crew_folder)).and_then(|n| {
+        let person = ws.tabs.note().filter(|n| crew::is_card(&n.rel, &ws.crew_folder)).and_then(|n| {
             let i = ws.crew.iter().position(|m| *m.rel == *n.rel)?;
             let m = &ws.crew[i];
             let count = ws.mentions.get(&m.key).copied().unwrap_or(0);
@@ -4845,6 +5292,11 @@ fn load_library(ws: &mut Workspace, graph_text: &str) -> Library {
     }
 }
 
+/// Scrolls the Live view to its top (a note just opened in the page).
+fn scroll_top() -> Task<Message> {
+    operation::scroll_to(live::scroll_id(), iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 })
+}
+
 fn start_timers(id: u64, timers: Vec<(Timer, std::time::Duration)>) -> Task<Message> {
     Task::batch(timers.into_iter().map(|(timer, delay)| {
         Task::perform(timer::after(delay), move |()| Message::Timer(id, timer))
@@ -4904,6 +5356,13 @@ fn shortcut_from_event(
     if key == Key::Named(Named::F2) {
         return Some(Shortcut::Rename);
     }
+    if modifiers.alt() && !modifiers.command() {
+        match key {
+            Key::Named(Named::ArrowLeft) => return Some(Shortcut::History(false)),
+            Key::Named(Named::ArrowRight) => return Some(Shortcut::History(true)),
+            _ => {}
+        }
+    }
     if modifiers.command() {
         return match key.as_ref() {
             Key::Character("o") => Some(Shortcut::OpenFolder),
@@ -4915,6 +5374,9 @@ fn shortcut_from_event(
             Key::Character("z") if modifiers.shift() => Some(Shortcut::Redo),
             Key::Character("z") => Some(Shortcut::Undo),
             Key::Character("y") => Some(Shortcut::Redo),
+            Key::Character("t") => Some(Shortcut::NewTab),
+            Key::Character("w") => Some(Shortcut::CloseTab),
+            Key::Named(Named::Tab) => Some(Shortcut::CycleTab(!modifiers.shift())),
             // Only when no text box copied first (Reading has none).
             Key::Character("c") if status == event::Status::Ignored => Some(Shortcut::Copy),
             _ => None,

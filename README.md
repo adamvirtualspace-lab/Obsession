@@ -24,6 +24,10 @@ The app remembers the last vault in `%APPDATA%\Obsession\last_vault.txt`.
 | Ctrl+O | Open a vault folder |
 | Ctrl+N | New note (starts in the open note's folder; `/` makes subfolders) |
 | Ctrl+P | Quick switcher |
+| Ctrl+T / Ctrl+W | New tab / close tab (middle-click a tab closes it too) |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Alt+← / Alt+→ | Back / forward in the tab's history (or the mouse's back and forward buttons) |
+| Ctrl+click | Open a link or a note in the file tree in a new tab |
 | Ctrl+E | Cycle Live / Source / Split / Reading |
 | Ctrl+S | Save now (autosave runs 1 s after you stop typing) |
 | Ctrl+Z / Ctrl+Y | Undo / redo (Ctrl+Shift+Z also redoes) |
