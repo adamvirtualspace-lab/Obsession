@@ -19,8 +19,11 @@
 //! - [`search`]: vault search (built on first use).
 //! - [`views`]: where you last looked in each graph and function
 //!   (`.obsessed/views.txt`).
+//! - [`bookmarks`]: notes pinned in the sidebar (`.obsessed/bookmarks.txt`).
+//! - [`vaults`]: the vaults this computer opened, for the vault switcher.
 //! - [`workspace`]: the open tabs (`.obsessed/workspace.txt`).
 
+pub mod bookmarks;
 pub mod crew;
 pub mod doc;
 pub mod func;
@@ -38,6 +41,7 @@ pub mod store;
 pub mod syntax;
 pub mod views;
 pub mod vault;
+pub mod vaults;
 pub mod workspace;
 pub mod write;
 

@@ -17,3 +17,8 @@ anyhow.workspace = true
 # The vault watcher, on every system. 9.0 or later: before, its Windows
 # backend woke every 100 ms.
 notify = { version = "9.0.0", default-features = false }
+
+# Deleting to the Recycle Bin (`trash.rs`): the shell's file operation.
+# The version iced's window library already uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }

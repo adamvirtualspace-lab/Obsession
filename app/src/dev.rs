@@ -298,6 +298,72 @@ pub fn after_scan(app: &mut App) -> Task<Message> {
                 Some("stup") => Message::Settings(crate::SettingsMessage::StatusMove(n(1) as usize, true)),
                 Some("strm") => Message::Settings(crate::SettingsMessage::StatusRemove(n(1) as usize)),
                 Some("compact") => Message::Settings(crate::SettingsMessage::Compact(parts.get(1) != Some(&"off"))),
+                // The file tree: `sbmove,rel,folder` drags `rel` onto the
+                // folder's row (`/`: the vault's name, the root) and lets go;
+                // `sbclick,rel` presses and lets go on a row; `sbmenu,rel`
+                // right-clicks it; `sbpick,rename|note|folder|bookmark|
+                // reveal|delete`; `sbyes` confirms the delete; `sbsort`,
+                // `sbcollapse`, `sbreveal`, `sbtags`, `sbbookmarks`,
+                // `sbcrew`, `sbnewfolder` + `sbtype,name` + `sbenter`; `vaults` opens the switcher, `vmanage`,
+                // `vname,i,name` + `vsave,i`, `vdone`, `vopen,i`,
+                // `vrename` (then `vname,i,name` + `vsave,i`), `vclose`.
+                Some(op) if op.starts_with("sb") || op.starts_with('v') => {
+                    use crate::sidebar::{MenuItem, Message as S};
+                    use crate::vault_switcher::Message as V;
+                    let index = |rel: &str| -> u32 {
+                        if rel == "/" {
+                            return crate::sidebar::ROOT;
+                        }
+                        app.workspace
+                            .as_ref()
+                            .and_then(|ws| ws.vault.entries.iter().position(|e| e.rel.eq_ignore_ascii_case(rel)))
+                            .map_or(crate::sidebar::ROOT - 1, |i| i as u32)
+                    };
+                    let arg = |i: usize| parts.get(i).copied().unwrap_or("");
+                    let s = |m: S| Message::Sidebar(m);
+                    match op {
+                        "sbmove" => {
+                            tasks.push(later(delay, s(S::Press(index(arg(1))))));
+                            tasks.push(later(delay + 30, s(S::Enter(index(arg(2))))));
+                            delay += 60;
+                            s(S::Released)
+                        }
+                        "sbclick" => {
+                            tasks.push(later(delay, s(S::Press(index(arg(1))))));
+                            delay += 30;
+                            s(S::Released)
+                        }
+                        "sbmenu" => s(S::Menu(index(arg(1)), iced::Point::new(120.0, 160.0))),
+                        "sbpick" => s(S::Pick(match arg(1) {
+                            "rename" => MenuItem::Rename,
+                            "note" => MenuItem::NewNoteHere,
+                            "folder" => MenuItem::NewFolderHere,
+                            "bookmark" => MenuItem::Bookmark,
+                            "reveal" => MenuItem::Reveal,
+                            _ => MenuItem::Delete,
+                        })),
+                        "sbyes" => s(S::ConfirmDelete(true)),
+                        "sbsort" => s(S::Sort),
+                        "sbcollapse" => s(S::CollapseAll),
+                        "sbreveal" => s(S::Reveal),
+                        "sbtags" => s(S::ToggleTags),
+                        "sbbookmarks" => s(S::ToggleBookmarks),
+                        "sbcrew" => s(S::Crew),
+                        "sbnewfolder" => s(S::NewFolder),
+                        // Type into the new-note / new-folder box, then Enter.
+                        "sbtype" => Message::NewNote(crate::new_note::Message::Input(parts[1..].join(","))),
+                        "sbenter" => Message::NewNote(crate::new_note::Message::Submit),
+                        "vaults" => s(S::Vaults),
+                        "vmanage" => Message::VaultSwitcher(V::Manage(true)),
+                        "vdone" => Message::VaultSwitcher(V::Manage(false)),
+                        "vname" => Message::VaultSwitcher(V::Draft(n(1) as usize, parts[2.min(parts.len())..].join(","))),
+                        "vsave" => Message::VaultSwitcher(V::SaveName(n(1) as usize)),
+                        "vopen" => Message::VaultSwitcher(V::Open(n(1) as usize)),
+                        "vrename" => Message::VaultSwitcher(V::Rename(true)),
+                        "vclose" => Message::VaultSwitcher(V::CloseVault),
+                        _ => Message::Settle,
+                    }
+                }
                 // Vault search: `search` opens it, `query,words` types, `pickhit`
                 // opens the selected line.
                 Some("search") => Message::Shortcut(crate::Shortcut::FindInVault),

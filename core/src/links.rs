@@ -20,6 +20,71 @@ use crate::vault::{Resolved, Vault};
 /// Where the index cache lives, from the vault root.
 pub const CACHE: &str = ".obsessed/cache/links.txt";
 
+/// The cache's first line. A cache from an older version (without tags)
+/// is read again from the notes.
+const CACHE_HEADER: &str = "obsession-links 2";
+
+/// A note's `#tags`, each once (the first spelling), in order: the body's
+/// (not in code, comments or links) and the frontmatter's `tags:` (`[a, b]`,
+/// `a, b` or a `- a` list; a leading `#` is dropped).
+pub fn tags(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |tag: &str| {
+        let tag = tag.trim().trim_matches(['"', '\'']).trim_start_matches('#');
+        let fine = !tag.is_empty()
+            && !tag.chars().all(|c| c.is_ascii_digit())
+            && !tag.contains(char::is_whitespace);
+        if fine && !out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            out.push(tag.to_owned());
+        }
+    };
+    let mut state = LineState::Start;
+    let mut in_list = false;
+    for line in text.trim_start_matches('\u{feff}').split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let was = state;
+        let (spans, next) = scan_line(state, line);
+        state = next;
+        if was == LineState::Frontmatter {
+            let trimmed = line.trim();
+            if in_list {
+                if let Some(item) = trimmed.strip_prefix('-') {
+                    add(item);
+                    continue;
+                }
+                in_list = false;
+            }
+            if !line.starts_with([' ', '\t'])
+                && let Some((key, value)) = trimmed.split_once(':')
+                && matches!(key.trim(), "tags" | "tag")
+            {
+                let value = value.trim().trim_start_matches('[').trim_end_matches(']');
+                in_list = value.is_empty();
+                for tag in value.split([',', ' ']) {
+                    add(tag);
+                }
+            }
+            continue;
+        }
+        for (range, kind) in spans {
+            match kind {
+                Kind::Tag => add(&line[range]),
+                // A heading is one span: its words may hold tags too.
+                Kind::Heading => {
+                    let words = line.trim_start().trim_start_matches('#');
+                    for (range, kind) in scan_line(LineState::Normal, words).0 {
+                        if kind == Kind::Tag {
+                            add(&words[range]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// Writes the index cache (creating `.obsessed/` with its `.gitignore`).
 pub fn save_cache(root: &Path, index: &LinkIndex) -> std::io::Result<()> {
     crate::log::ensure(root)?;
@@ -485,6 +550,8 @@ struct Indexed {
     mentions: Vec<(String, char)>,
     /// The note's own `statuses:`, if it has them.
     format: Option<crate::status::Format>,
+    /// Its `#tags` (body and frontmatter `tags:`), each once.
+    tags: Vec<String>,
     /// The file's modified time (ns since 1970) and size when it was read,
     /// for the cache. `None` when indexed from text being edited.
     stamp: Option<(u64, u64)>,
@@ -563,6 +630,7 @@ fn index_text(text: &str) -> Indexed {
         outline: outline(text),
         mentions: crate::crew::task_mentions(text),
         format: crate::status::from_frontmatter(text.lines()).and_then(|l| l.format),
+        tags: tags(text),
         stamp: None,
     }
 }
@@ -571,7 +639,7 @@ fn index_text(text: &str) -> Indexed {
 fn parse_cache(text: &str) -> HashMap<String, Indexed> {
     let mut out: HashMap<String, Indexed> = HashMap::new();
     let mut lines = text.lines();
-    if lines.next() != Some("obsession-links 1") {
+    if lines.next() != Some(CACHE_HEADER) {
         return out;
     }
     let mut current: Option<(String, Indexed)> = None;
@@ -624,6 +692,7 @@ fn parse_cache(text: &str) -> HashMap<String, Indexed> {
                     note.outline.blocks.push((unesc(b), line));
                 }
             }
+            ["T", tag] => note.tags.push(unesc(tag)),
             ["M", ch, name] => {
                 if let Some(c) = unesc(ch).chars().next() {
                     note.mentions.push((unesc(name), c));
@@ -723,7 +792,7 @@ impl LinkIndex {
     /// The index as cache text. Notes indexed from unsaved text (no stamp)
     /// are left out, so they're read again next time.
     pub fn to_cache(&self) -> String {
-        let mut out = String::from("obsession-links 1\n");
+        let mut out = format!("{CACHE_HEADER}\n");
         let mut rels: Vec<&Box<str>> = self.notes.keys().collect();
         rels.sort();
         for rel in rels {
@@ -741,6 +810,9 @@ impl LinkIndex {
             }
             for (name, ch) in &note.mentions {
                 out.push_str(&format!("M\t{}\t{}\n", esc(&ch.to_string()), esc(name)));
+            }
+            for tag in &note.tags {
+                out.push_str(&format!("T\t{}\n", esc(tag)));
             }
             if let Some(format) = &note.format {
                 for s in format.statuses() {
@@ -814,6 +886,23 @@ impl LinkIndex {
                 }
             }
         }
+        out
+    }
+
+    /// Every tag in the vault with how many notes have it, by name. Tags
+    /// that differ only in case are one (Obsidian's way), shown as first
+    /// met in path order.
+    pub fn tag_counts(&self) -> Vec<(String, u32)> {
+        let mut rels: Vec<&Box<str>> = self.notes.keys().collect();
+        rels.sort();
+        let mut by_key: HashMap<String, (String, u32)> = HashMap::new();
+        for rel in rels {
+            for tag in &self.notes[rel].tags {
+                by_key.entry(tag.to_lowercase()).or_insert_with(|| (tag.clone(), 0)).1 += 1;
+            }
+        }
+        let mut out: Vec<(String, u32)> = by_key.into_values().collect();
+        out.sort_by_cached_key(|(tag, _)| tag.to_lowercase());
         out
     }
 
@@ -1233,5 +1322,40 @@ mod tests {
         assert_eq!(relative_path("a/c", "a/b.md"), "../b.md");
         assert_eq!(relative_path("x/y", "a/b.md"), "../../a/b.md");
         assert_eq!(relative_path("A", "a/b.md"), "b.md");
+    }
+
+
+    #[test]
+    fn finds_tags_in_body_and_frontmatter() {
+        let text = concat!(
+            "---\ntags: [rig, \"#Anim\"]\nup: x\n---\n",
+            "# Head #lighting\nSome #rig/face and #2024 `#code` #ANIM\n",
+            "```\n#fenced\n```\n[[note#heading]] #done.\n"
+        );
+        assert_eq!(tags(text), ["rig", "Anim", "lighting", "rig/face", "done"]);
+        let list = "---\ntags:\n  - one\n  - '#two'\ncrew: _crew\n---\nbody #three\n";
+        assert_eq!(tags(list), ["one", "two", "three"]);
+        assert_eq!(tags("---\ntag: a, b\n---\n"), ["a", "b"]);
+        assert_eq!(tags("no frontmatter, tags: x\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn counts_tags_across_notes_and_caches_them() {
+        let mut index = LinkIndex::default();
+        index.update("a.md", "#rig #Anim");
+        index.update("b.md", "#anim and #anim again");
+        index.update("c.md", "---\ntags: [zz]\n---\n");
+        assert_eq!(index.tag_counts(), [("Anim".to_owned(), 2), ("rig".to_owned(), 1), ("zz".to_owned(), 1)]);
+        index.remove("a.md");
+        assert_eq!(index.tag_counts(), [("anim".to_owned(), 1), ("zz".to_owned(), 1)]);
+        // Through the cache text (a stamp makes a note cacheable).
+        for note in index.notes.values_mut() {
+            note.stamp = Some((1, 1));
+        }
+        let parsed = parse_cache(&index.to_cache());
+        assert_eq!(parsed["b.md"].tags, ["anim"]);
+        assert_eq!(parsed["c.md"].tags, ["zz"]);
+        // A cache from before tags is not used.
+        assert!(parse_cache("obsession-links 1\nN\ta.md\t1\t1\n").is_empty());
     }
 }

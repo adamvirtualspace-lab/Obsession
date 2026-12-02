@@ -54,6 +54,9 @@ impl Entry {
 pub struct Vault {
     pub root: PathBuf,
     pub entries: Vec<Entry>,
+    /// Each entry's modified time (ms since 1970; 0 for folders and when
+    /// unknown), filled by `scan`. Empty for a vault made from entries.
+    modified: Vec<u64>,
     /// Lowercased note name (no folder, no `.md`) -> entry indices.
     names: HashMap<String, Vec<u32>>,
     /// Lowercased path without `.md` -> entry index.
@@ -74,8 +77,11 @@ impl Vault {
         let root = root.into();
         let mut entries = Vec::new();
         let mut files = Vec::new();
-        scan_dir(&root, "", 0, &mut entries, &mut files)?;
-        Ok(Self::from_entries(root, entries).with_files(files))
+        let mut modified = Vec::new();
+        scan_dir(&root, "", 0, &mut entries, &mut modified, &mut files)?;
+        let mut vault = Self::from_entries(root, entries).with_files(files);
+        vault.modified = modified;
+        Ok(vault)
     }
 
     /// Adds the attachments (paths from the vault root).
@@ -115,7 +121,14 @@ impl Vault {
             files: Vec::new(),
             file_names: HashMap::new(),
             file_paths: HashMap::new(),
+            modified: Vec::new(),
         }
+    }
+
+    /// When the entry at `index` was last modified (ms since 1970), as the
+    /// scan saw it; 0 for folders and when unknown.
+    pub fn modified(&self, index: usize) -> u64 {
+        self.modified.get(index).copied().unwrap_or(0)
     }
 
     /// The note at exactly this path (any case, `.md` optional).
@@ -409,7 +422,14 @@ impl<'a> Resolved<'a> {
     }
 }
 
-fn scan_dir(dir: &Path, rel: &str, depth: u16, out: &mut Vec<Entry>, files: &mut Vec<Box<str>>) -> io::Result<()> {
+fn scan_dir(
+    dir: &Path,
+    rel: &str,
+    depth: u16,
+    out: &mut Vec<Entry>,
+    modified: &mut Vec<u64>,
+    files: &mut Vec<Box<str>>,
+) -> io::Result<()> {
     let mut folders = Vec::new();
     let mut notes = Vec::new();
 
@@ -426,14 +446,22 @@ fn scan_dir(dir: &Path, rel: &str, depth: u16, out: &mut Vec<Entry>, files: &mut
         if file_type.is_dir() {
             folders.push(name.to_owned());
         } else if file_type.is_file() && has_md_extension(name) {
-            notes.push(name.to_owned());
+            // On Windows the directory listing already holds the time, so
+            // this costs no extra call per note.
+            let time = item
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            notes.push((name.to_owned(), time));
         } else if file_type.is_file() && is_attachment(name) {
             files.push(join(rel, name).into_boxed_str());
         }
     }
 
     folders.sort_by_cached_key(|n| n.to_lowercase());
-    notes.sort_by_cached_key(|n| n.to_lowercase());
+    notes.sort_by_cached_key(|(n, _)| n.to_lowercase());
 
     for name in folders {
         let child_rel = join(rel, &name);
@@ -442,15 +470,17 @@ fn scan_dir(dir: &Path, rel: &str, depth: u16, out: &mut Vec<Entry>, files: &mut
             depth,
             kind: Kind::Folder,
         });
+        modified.push(0);
         // An unreadable folder is shown but stays empty.
-        let _ = scan_dir(&dir.join(&name), &child_rel, depth + 1, out, files);
+        let _ = scan_dir(&dir.join(&name), &child_rel, depth + 1, out, modified, files);
     }
-    for name in notes {
+    for (name, time) in notes {
         out.push(Entry {
             rel: join(rel, &name).into_boxed_str(),
             depth,
             kind: Kind::Note,
         });
+        modified.push(time);
     }
     Ok(())
 }
@@ -623,6 +653,11 @@ pub(crate) mod tests {
         let files: Vec<&str> = v.files.iter().map(|f| &**f).collect();
         assert_eq!(files, ["anim/Ref.JPG", "image.png"]);
         assert_eq!(v.attachment("ref.jpg", None), Some("anim/Ref.JPG"));
+        // Notes carry their modified time; folders none.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert_eq!(v.modified(0), 0);
+        assert!(v.modified(1).abs_diff(now) < 60_000, "{} vs {now}", v.modified(1));
+        assert_eq!(v.modified(99), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
