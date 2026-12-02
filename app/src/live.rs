@@ -80,13 +80,9 @@ const EDGE_SPEED: f32 = 0.5;
 /// ...a step this often.
 pub const EDGE_STEP: Duration = Duration::from_millis(16);
 
-pub fn editor_id() -> Id {
-    Id::new("live-editor")
-}
-
-pub fn scroll_id() -> Id {
-    Id::new("live-scroll")
-}
+/// Numbers each Live view, for its widget ids: two panes can show two at
+/// once, and an operation (focus, scroll) must reach only its own.
+static NEXT_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -215,6 +211,8 @@ pub struct Live {
     /// In a tab that isn't on screen: only the text is kept, nothing drawn
     /// (`park` / `unpark`).
     parked: bool,
+    /// This view's number, for `editor_id` and `scroll_id`.
+    view: u64,
 }
 
 impl Live {
@@ -245,9 +243,20 @@ impl Live {
             editor_pressed: false,
             completing: false,
             parked: false,
+            view: NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         live.rebuild(format);
         live
+    }
+
+    /// The id of this view's editor (for focusing it).
+    pub fn editor_id(&self) -> Id {
+        Id::from(format!("live-editor-{}", self.view))
+    }
+
+    /// The id of this view's page (for scrolling it).
+    pub fn scroll_id(&self) -> Id {
+        Id::from(format!("live-scroll-{}", self.view))
     }
 
     /// Re-draws every line (after a status format change).
@@ -924,7 +933,7 @@ impl Live {
             .width(Fill);
 
         scrollable(container(page).center_x(Fill))
-        .id(scroll_id())
+        .id(self.scroll_id())
         .on_scroll(Message::Scrolled)
         .height(Fill)
         .width(Fill)
@@ -1310,7 +1319,7 @@ impl Live {
         };
 
         let editor = iced::widget::text_editor(&self.content)
-            .id(editor_id())
+            .id(self.editor_id())
             .on_action(Message::Edit)
             .key_binding(move |press: KeyPress| {
                 #[cfg(debug_assertions)]

@@ -1535,6 +1535,37 @@ don't depend on it and go first, as the quickest visible wins.
    any combination, as in both screenshots. Each pane's mode (Live, Source,
    Reading) is its own; the old Split mode becomes simply two panes on one
    note.
+
+   ✅ **Done (December 2026)**. `panes.rs`: the page area is a `pane_grid`
+   (`Panes { grid, focus }`, a `Leaf { front, mode }` per pane); every tab
+   stays in the one `Tabs` list, tagged with its pane (`Tab::pane`), so
+   renames, deletes, saves and outside changes reach every pane untouched.
+   The focused pane works as the single page did; the others' front tabs
+   stay drawn, their graph, function editor and undo kept on the tab
+   (`stow_focus` / `load_focus`). A click or a key in another pane gives it
+   the focus first, then does what it does there (follows the link, places
+   the caret); scrolling a pane doesn't move the focus. Each pane has its
+   own mode; the toolbar shows and sets the focused pane's. Dragging a tab
+   by its title past 6 px: a label follows the pointer; over a page, the
+   half (or the whole page, in its middle) where it would go is shaded with
+   an accent outline; over a strip, an accent bar marks its place. Letting
+   go reorders, joins or splits (`drop_tab`; the tab comes to the front
+   with the focus); a pane left without tabs closes, and so does a pane
+   whose last tab is closed, unless it's the only one. Dividers drag (1 px,
+   accent under the pointer). `workspace.txt` keeps the tree: `split
+   side-by-side|stacked ratio`, then each `pane mode` with its tabs and
+   `front`, and `focus`; files from before read as one pane. Each Live view
+   has its own widget ids now (`Live::scroll_id` / `editor_id`), so two
+   panes never scroll or focus each other. Checked: core tests for the
+   format; screenshots of a side-by-side split, a stacked one inside it,
+   per-pane modes, joining, closing down to one pane, the restored layout,
+   and a drag in progress (dev hooks `drop`, `held`, `pane`, `resize`);
+   idle CPU 0 with two panes (97 MB). Not yet checked by hand with the
+   mouse: the screen was locked.
+
+   Change of plan: the old Split mode stays, beside panes. It keeps the
+   source and its preview scrolled level with each other, which two panes on
+   one note don't.
 5. **Detached windows.** Drag a tab out of the window and let go outside
    it: a new window opens there with that tab (its own panes and tabs, the
    same vault). Drag a tab from one window onto another's tab strip or pane

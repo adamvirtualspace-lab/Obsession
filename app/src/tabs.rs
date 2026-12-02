@@ -1,30 +1,45 @@
 //! Tabs: each one shows a note (or a graph, which is a note too), or
-//! nothing yet, and keeps its own back / forward history. One tab is in
-//! front ("focused"); everything that means "the open note" asks for it
-//! (`Tabs::note`). A tab that isn't on screen keeps its note's text and
-//! undo history but not its drawn view (`Note::park`).
+//! nothing yet, and keeps its own back / forward history. Every tab sits in
+//! a pane (`Tab::pane`; the panes themselves are `App::panes`), and each
+//! pane has one tab in front. The focused pane's front tab is "focused";
+//! everything that means "the open note" asks for it (`Tabs::note`). A tab
+//! that isn't on screen keeps its note's text and undo history but not its
+//! drawn view (`Note::park`); the other panes' front tabs stay drawn.
 //!
-//! Tab ids are never reused, so a pane (milestone 12, item 4) or a window
-//! (item 5) can own a tab by its id. Notes keep their own ids (`Note::id`,
-//! new for each note opened) for their timers.
+//! All tabs, whatever their pane, are in one list, in strip order within
+//! each pane, so what walks every tab (a rename, a save) needn't know about
+//! panes. Tab ids are never reused, so a pane or a window (item 5) can own
+//! a tab by its id. Notes keep their own ids (`Note::id`, new for each note
+//! opened) for their timers.
 
+use iced::widget::pane_grid::Pane;
 use iced::widget::{Space, button, container, mouse_area, row, text};
 use iced::{Background, Border, Color, Element, Fill, Font, Length};
 
 use obsession_core::history::Elsewhere;
-use obsession_core::workspace::{Layout, TabEntry};
+use obsession_core::workspace::TabEntry;
 
 use crate::func_editor::Editor;
+use crate::graph::Graph;
 use crate::note::Note;
 use crate::theme;
 
 pub type TabId = u64;
+
+static NEXT_TAB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new tab id, never used before.
+pub fn next_id() -> TabId {
+    NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How many notes Back remembers per tab.
 const HISTORY: usize = 50;
 
 pub struct Tab {
     pub id: TabId,
+    /// The pane it's in.
+    pub pane: Pane,
     pub note: Option<Note>,
     /// Notes visited in this tab before, oldest first.
     pub back: Vec<Box<str>>,
@@ -40,12 +55,16 @@ pub struct Tab {
     pub show_graph: bool,
     pub editor: Option<Editor>,
     pub elsewhere: Elsewhere,
+    /// Its graph, while it's in front of a pane without the focus (the
+    /// focused pane's is `App::graph`; a tab behind has none).
+    pub graph: Option<Box<Graph>>,
 }
 
 impl Tab {
-    fn new(id: TabId) -> Self {
+    pub fn new(id: TabId, pane: Pane) -> Self {
         Self {
             id,
+            pane,
             note: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -53,6 +72,7 @@ impl Tab {
             show_graph: true,
             editor: None,
             elsewhere: Elsewhere::default(),
+            graph: None,
         }
     }
 
@@ -101,11 +121,19 @@ impl Tab {
 
 #[derive(Default)]
 pub struct Tabs {
+    /// Every pane's tabs.
     pub list: Vec<Tab>,
+    /// The focused pane's front tab.
     pub focused: Option<TabId>,
-    next_id: TabId,
     /// The tab under the pointer, for its hover colour.
     pub hovered: Option<TabId>,
+}
+
+/// Where a dragged tab would go in a strip: before this tab, or at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Before(TabId),
+    End,
 }
 
 #[derive(Debug, Clone)]
@@ -122,14 +150,40 @@ pub enum Message {
 }
 
 impl Tabs {
-    /// Adds an empty tab after the focused one (or at the end) and returns
-    /// its id. It isn't focused yet.
-    pub fn add(&mut self) -> TabId {
-        self.next_id += 1;
-        let id = self.next_id;
-        let at = self.focused_index().map_or(self.list.len(), |i| i + 1);
-        self.list.insert(at, Tab::new(id));
+    /// Adds an empty tab to a pane, after the focused one if it's there
+    /// (else after the pane's last), and returns its id. It isn't focused
+    /// yet.
+    pub fn add(&mut self, pane: Pane) -> TabId {
+        let id = next_id();
+        let at = match self.focused_index().filter(|&i| self.list[i].pane == pane) {
+            Some(i) => i + 1,
+            None => self.end_of(pane),
+        };
+        self.list.insert(at, Tab::new(id, pane));
         id
+    }
+
+    /// Where a tab added at the end of a pane's strip goes in the list.
+    fn end_of(&self, pane: Pane) -> usize {
+        self.list.iter().rposition(|t| t.pane == pane).map_or(self.list.len(), |i| i + 1)
+    }
+
+    /// A pane's tabs, in strip order.
+    pub fn in_pane(&self, pane: Pane) -> impl Iterator<Item = &Tab> {
+        self.list.iter().filter(move |t| t.pane == pane)
+    }
+
+    /// Moves a tab into a pane's strip (its own or another's), before
+    /// `before` or at the end.
+    pub fn move_to(&mut self, id: TabId, pane: Pane, before: Option<TabId>) {
+        let Some(i) = self.index(id) else { return };
+        let mut tab = self.list.remove(i);
+        tab.pane = pane;
+        let at = match before.and_then(|b| self.index(b)) {
+            Some(at) => at,
+            None => self.end_of(pane),
+        };
+        self.list.insert(at, tab);
     }
 
     pub fn index(&self, id: TabId) -> Option<usize> {
@@ -179,21 +233,26 @@ impl Tabs {
         self.notes_mut().filter(move |n| &*n.rel == rel)
     }
 
-    /// The tab to focus when `id` closes: the one after it, else the one
-    /// before.
+    /// The tab to bring to the front of its pane when `id` leaves it: the
+    /// one after it in the strip, else the one before.
     pub fn neighbour(&self, id: TabId) -> Option<TabId> {
-        let i = self.index(id)?;
-        self.list.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| self.list.get(j))).map(|t| t.id)
+        let pane = self.get(id)?.pane;
+        let strip: Vec<TabId> = self.in_pane(pane).map(|t| t.id).collect();
+        let i = strip.iter().position(|&t| t == id)?;
+        strip.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| strip.get(j))).copied()
     }
 
-    /// The tab `step` places from the focused one, going round.
+    /// The tab `step` places from the focused one in its strip, going
+    /// round.
     pub fn cycle(&self, step: isize) -> Option<TabId> {
-        let n = self.list.len() as isize;
+        let pane = self.focused()?.pane;
+        let strip: Vec<TabId> = self.in_pane(pane).map(|t| t.id).collect();
+        let n = strip.len() as isize;
         if n < 2 {
             return None;
         }
-        let i = self.focused_index()? as isize;
-        Some(self.list[(i + step).rem_euclid(n) as usize].id)
+        let i = strip.iter().position(|&t| Some(t) == self.focused)? as isize;
+        Some(strip[(i + step).rem_euclid(n) as usize])
     }
 
     /// Takes a tab out (its note is the caller's to unpin).
@@ -208,38 +267,14 @@ impl Tabs {
         Some(self.list.remove(i))
     }
 
-    /// What `.obsessed/workspace.txt` keeps.
-    pub fn layout(&self) -> Layout {
-        Layout {
-            tabs: self.list.iter().map(Tab::entry).collect(),
-            focus: self.focused_index().unwrap_or(0),
-        }
-    }
-
-    /// Empty tabs for a saved layout's (notes are opened into them by the
-    /// app); returns their ids, in order.
-    pub fn restore(&mut self, layout: &Layout) -> Vec<TabId> {
-        layout
-            .tabs
-            .iter()
-            .map(|entry| {
-                self.next_id += 1;
-                let mut tab = Tab::new(self.next_id);
-                tab.back = entry.back.iter().map(|r| r.as_str().into()).collect();
-                tab.forward = entry.forward.iter().map(|r| r.as_str().into()).collect();
-                tab.preview = entry.preview;
-                self.list.push(tab);
-                self.next_id
-            })
-            .collect()
-    }
-
-    /// The tab strip: back / forward for the focused tab, a tab per open
-    /// tab (title, ×; italic while it's a preview), and + for a new one.
-    pub fn view(&self) -> Element<'_, Message> {
-        let focused = self.focused();
-        let can_back = focused.is_some_and(|t| !t.back.is_empty());
-        let can_forward = focused.is_some_and(|t| !t.forward.is_empty());
+    /// A pane's tab strip: back / forward for its front tab, a tab per tab
+    /// in it (title, ×; italic while it's a preview), and + for a new one.
+    /// `focused`: the pane has the keyboard (its front tab is brighter);
+    /// `mark`: where a dragged tab would land.
+    pub fn view(&self, pane: Pane, front: Option<TabId>, focused: bool, mark: Option<Mark>) -> Element<'_, Message> {
+        let front_tab = front.and_then(|id| self.get(id));
+        let can_back = front_tab.is_some_and(|t| !t.back.is_empty());
+        let can_forward = front_tab.is_some_and(|t| !t.forward.is_empty());
         let arrow = |label: &'static str, enabled: bool, message: Message, tip: &'static str| {
             let b = button(text(label).size(theme::TEXT_SIZE).color(if enabled { theme::TEXT } else { theme::FAINT }))
                 .padding([2, 7])
@@ -253,19 +288,20 @@ impl Tabs {
         ]
         .align_y(iced::Center)
         .height(Fill);
-        // A thin divider between two tabs, unless one of them is lit.
-        let lit = |t: &Tab| self.focused == Some(t.id) || self.hovered == Some(t.id);
-        for (i, tab) in self.list.iter().enumerate() {
-            if i > 0 {
-                let divide = !lit(tab) && !lit(&self.list[i - 1]);
-                strip = strip.push(
-                    container(Space::new().width(1).height(16)).style(move |_: &iced::Theme| container::Style {
-                        background: divide.then_some(Background::Color(theme::LINE)),
-                        ..container::Style::default()
-                    }),
-                );
+        // A thin divider between two tabs, unless one of them is lit; an
+        // accent bar where a dragged tab would land.
+        let lit = |t: &Tab| front == Some(t.id) || self.hovered == Some(t.id);
+        let tabs: Vec<&Tab> = self.in_pane(pane).collect();
+        for (i, tab) in tabs.iter().enumerate() {
+            let marked = mark == Some(Mark::Before(tab.id));
+            if i > 0 || marked {
+                let divide = i > 0 && !lit(tab) && !lit(tabs[i - 1]);
+                strip = strip.push(divider(divide, marked));
             }
-            strip = strip.push(self.view_tab(tab));
+            strip = strip.push(self.view_tab(tab, front == Some(tab.id), focused));
+        }
+        if mark == Some(Mark::End) {
+            strip = strip.push(divider(false, true));
         }
         strip = strip.push(Space::new().width(4)).push(tooltip(
             button(text("+").size(16).color(theme::MUTED))
@@ -286,15 +322,22 @@ impl Tabs {
             .into()
     }
 
-    fn view_tab<'a>(&'a self, tab: &'a Tab) -> Element<'a, Message> {
-        let active = self.focused == Some(tab.id);
+    /// `active`: in front of its pane; `focused`: the pane has the
+    /// keyboard.
+    fn view_tab<'a>(&'a self, tab: &'a Tab, active: bool, focused: bool) -> Element<'a, Message> {
         let hovered = self.hovered == Some(tab.id);
         let font = Font {
             style: if tab.preview { iced::font::Style::Italic } else { iced::font::Style::Normal },
             weight: if active { iced::font::Weight::Semibold } else { iced::font::Weight::Normal },
             ..theme::UI_FONT
         };
-        let color = if active { theme::HEADING } else if hovered { theme::TEXT } else { theme::MUTED };
+        let color = if active && focused {
+            theme::HEADING
+        } else if active || hovered {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        };
         let name = tab.title();
         // Cut to the room the tab has, with "…" (iced doesn't ellipsize).
         let title = iced::widget::responsive(move |size| {
@@ -364,6 +407,22 @@ fn ellipsize(name: &str, width: f32, size: f32) -> String {
     }
     let keep: String = name.chars().take(fits.saturating_sub(1)).collect();
     format!("{}…", keep.trim_end())
+}
+
+/// Between two tabs: a thin line (`divide`), or an accent bar where a
+/// dragged tab would land (`marked`), or just room.
+fn divider<'a>(divide: bool, marked: bool) -> Element<'a, Message> {
+    container(Space::new().width(if marked { 3 } else { 1 }).height(if marked { 22 } else { 16 }))
+        .style(move |_: &iced::Theme| container::Style {
+            background: if marked {
+                Some(Background::Color(theme::ACCENT))
+            } else {
+                divide.then_some(Background::Color(theme::LINE))
+            },
+            border: Border { radius: 1.5.into(), ..Border::default() },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// A borderless little button: lit on hover.

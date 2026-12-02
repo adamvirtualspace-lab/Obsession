@@ -21,7 +21,7 @@
 //!   (`.obsessed/views.txt`).
 //! - [`bookmarks`]: notes pinned in the sidebar (`.obsessed/bookmarks.txt`).
 //! - [`vaults`]: the vaults this computer opened, for the vault switcher.
-//! - [`workspace`]: the open tabs (`.obsessed/workspace.txt`).
+//! - [`workspace`]: the open panes and tabs (`.obsessed/workspace.txt`).
 
 pub mod bookmarks;
 pub mod crew;

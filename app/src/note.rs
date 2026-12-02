@@ -357,6 +357,11 @@ impl Note {
         scroll
     }
 
+    /// In a tab that isn't on screen (`park`).
+    pub fn is_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
     pub fn is_live_editing(&self) -> bool {
         matches!(&self.body, Body::Live(live) if live.active.is_some())
     }
@@ -685,6 +690,20 @@ impl Note {
         match &self.body {
             Body::Live(live) => Some(live),
             Body::Source(_) => self.mirror.as_ref(),
+        }
+    }
+
+    /// The scrollable of the Live view on screen (the note's own, or
+    /// Split's mirror).
+    pub fn scroll_id(&self) -> Option<iced::widget::Id> {
+        self.shown_live_ref().map(Live::scroll_id)
+    }
+
+    /// The Live view's editor, in Live and Reading modes.
+    pub fn editor_id(&self) -> Option<iced::widget::Id> {
+        match &self.body {
+            Body::Live(live) => Some(live.editor_id()),
+            Body::Source(_) => None,
         }
     }
 

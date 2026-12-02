@@ -14,6 +14,7 @@ mod live;
 mod live_text;
 mod new_note;
 mod note;
+mod panes;
 mod pictures;
 mod right_click;
 mod runs;
@@ -62,8 +63,8 @@ use pictures::Pictures;
 use sidebar::Tree;
 use status_menu::StatusMenu;
 use switcher::Switcher;
+use panes::Panes;
 use tabs::{Tab, TabId, Tabs};
-use obsession_core::workspace::Layout;
 
 pub fn main() -> iced::Result {
     graphics_defaults();
@@ -173,7 +174,11 @@ enum Message {
     /// A message from the page of the tab with this id (the note's view,
     /// its graph, its function editor).
     InTab(TabId, Box<Message>),
+    /// From the focused pane's tab strip (the dev hooks send it).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Tab(tabs::Message),
+    /// The panes: a click, a divider dragged, a strip, a tab dragged.
+    Pane(panes::Message),
     /// Ctrl, Shift or Alt went down or up (Ctrl+click opens in a new tab).
     Modifiers(keyboard::Modifiers),
     #[cfg(debug_assertions)]
@@ -230,8 +235,11 @@ struct Workspace {
     vault: Arc<Vault>,
     store: Store,
     tree: Tree,
-    /// The open tabs; the focused one's note is "the open note".
+    /// The open tabs, every pane's; the focused one's note is "the open
+    /// note".
     tabs: Tabs,
+    /// The splits of the page area (`panes.rs`).
+    panes: Panes,
     /// `statuses:` from `_settings.md`, the team default.
     team: Option<Format>,
     /// Who links to whom (empty until `indexed`).
@@ -450,6 +458,8 @@ struct App {
     /// The pointer is on the tree's edge, or dragging it.
     sidebar_edge: bool,
     resizing_sidebar: bool,
+    /// A tab held by its title (a click, or a drag to another place).
+    tab_drag: Option<panes::TabDrag>,
     show_link_wires: bool,
     /// The quick switcher is picking a note for the graph, not opening one.
     adding_node: bool,
@@ -637,6 +647,7 @@ impl App {
             show_sidebar: !prefs.sidebar_hidden,
             sidebar_edge: false,
             resizing_sidebar: false,
+            tab_drag: None,
             workspace: None,
             mode: Mode::default(),
             switcher: None,
@@ -703,19 +714,30 @@ impl App {
         }
         let graph = self.show_graph && self.graph.is_some();
         let showing = self.mode != Mode::Source && !graph;
-        let near = match ws.tabs.note() {
-            Some(note) if showing => note.pictures_near(),
-            _ => Vec::new(),
-        };
         let from = ws.tabs.note().map(|n| n.rel.to_string());
+        // The focused page's, and every other pane's showing a note.
+        let mut pages: Vec<&Note> = ws.tabs.note().filter(|_| showing).into_iter().collect();
+        for (pane, leaf) in ws.panes.grid.iter() {
+            let Some(tab) = leaf.front.filter(|_| *pane != ws.panes.focus).and_then(|id| ws.tabs.get(id)) else {
+                continue;
+            };
+            if leaf.mode != Mode::Source
+                && !(tab.show_graph && tab.graph.is_some())
+                && let Some(note) = &tab.note
+            {
+                pages.push(note);
+            }
+        }
         let mut targets = HashMap::new();
         let mut keys = Vec::new();
-        for (target, width) in near {
-            let rel: Option<Box<str>> = ws.vault.attachment(&target, from.as_deref()).map(Box::from);
-            if let Some(rel) = &rel {
-                keys.push(pictures::Key { rel: rel.clone(), width, square: false });
+        for note in pages {
+            for (target, width) in note.pictures_near() {
+                let rel: Option<Box<str>> = ws.vault.attachment(&target, Some(&note.rel)).map(Box::from);
+                if let Some(rel) = &rel {
+                    keys.push(pictures::Key { rel: rel.clone(), width, square: false });
+                }
+                targets.insert(target, rel);
             }
-            targets.insert(target, rel);
         }
         self.pictures.set_targets(targets);
         // Portraits: the graph's crew, and the open crew card's own.
@@ -795,13 +817,7 @@ impl App {
         let task = Task::batch([task, self.want_pictures(), self.follow_open_note()]);
         // Split mode: scroll the read-only view to stay level with the editor.
         match self.note_mut().and_then(Note::take_mirror_scroll) {
-            Some(y) => Task::batch([
-                task,
-                operation::scroll_to(
-                    live::scroll_id(),
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-                ),
-            ]),
+            Some(y) => Task::batch([task, self.scroll_page(y)]),
             None => task,
         }
     }
@@ -842,7 +858,7 @@ impl App {
                 // Leaving the old vault, if any.
                 self.save_views();
                 if let Some(old) = &self.workspace {
-                    let _ = old.tabs.layout().save(&old.vault.root);
+                    let _ = panes::saved_layout(old, self.mode).save(&old.vault.root);
                 }
                 settings::remember_vault(&vault.root);
                 let store = Store::new(&vault.root);
@@ -881,6 +897,7 @@ impl App {
                     store,
                     tree,
                     tabs: Tabs::default(),
+                    panes: Panes::new(self.mode),
                     team: None,
                     links: LinkIndex::default(),
                     indexed: false,
@@ -1100,7 +1117,7 @@ impl App {
                 let id = note.id;
                 let focus = match self.mode {
                     Mode::Source | Mode::Split => Task::none(),
-                    _ => operation::focus(live::editor_id()),
+                    _ => note.editor_id().map_or_else(Task::none, operation::focus),
                 };
                 Task::batch([start_timers(id, performed.timers), focus])
             }
@@ -1161,6 +1178,11 @@ impl App {
             }
             Message::LeftUp => {
                 let mut tasks = Vec::new();
+                if let Some(drag) = self.tab_drag.take()
+                    && drag.moving
+                {
+                    tasks.push(self.drop_tab(drag));
+                }
                 if self.resizing_sidebar {
                     tasks.push(self.handle(Message::SidebarRelease));
                 }
@@ -1350,6 +1372,26 @@ impl App {
                 if ws.tabs.focused == Some(id) {
                     return self.handle(*message);
                 }
+                // From another pane's page: a click there gives that pane
+                // the focus first; scrolling it doesn't.
+                if let Some(pane) = ws.panes.showing(id) {
+                    return match *message {
+                        Message::Live(live::Message::MouseUp) => self.handle(*message),
+                        Message::Live(m @ (live::Message::Scrolled(_) | live::Message::PicturesShown)) => {
+                            self.behind_live(id, m)
+                        }
+                        Message::Edit(action @ iced::widget::text_editor::Action::Scroll { .. }) => {
+                            self.behind_scroll(id, action)
+                        }
+                        Message::Live(live::Message::Reveal(_) | live::Message::DragAt { .. })
+                        | Message::Graph(graph::Message::Viewed(_))
+                        | Message::Editor(func_editor::Message::Viewed(_)) => Task::none(),
+                        message => {
+                            let focus = self.focus_pane(pane);
+                            Task::batch([focus, self.handle(message)])
+                        }
+                    };
+                }
                 // Late, from a tab that has gone behind or closed: only
                 // what's still the same everywhere counts.
                 match *message {
@@ -1358,6 +1400,7 @@ impl App {
                 }
             }
             Message::Tab(message) => self.tab_message(message),
+            Message::Pane(message) => self.pane_message(message),
             Message::Modifiers(modifiers) => {
                 self.modifiers = modifiers;
                 Task::none()
@@ -1389,6 +1432,33 @@ impl App {
                 }
             }
             #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::DropTab(index, place)) => match self.dev_drag(index, &place, Point::ORIGIN) {
+                Some(drag) => self.drop_tab(drag),
+                None => Task::none(),
+            },
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::Held(index, place, x, y)) => {
+                self.tab_drag = self.dev_drag(index, &place, Point::new(x, y));
+                Task::none()
+            }
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::FocusPane(index)) => {
+                match self.workspace.as_ref().and_then(|ws| ws.panes.ordered().get(index).copied()) {
+                    Some(pane) => self.focus_pane(pane),
+                    None => Task::none(),
+                }
+            }
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::Resize(ratio)) => {
+                if let Some(ws) = &mut self.workspace
+                    && let iced::widget::pane_grid::Node::Split { id, .. } = ws.panes.grid.layout()
+                {
+                    let split = *id;
+                    ws.panes.grid.resize(split, ratio);
+                }
+                Task::none()
+            }
+            #[cfg(debug_assertions)]
             Message::Dev(dev::Step::UndoRun) => match self.workspace.as_ref().and_then(|ws| ws.runs.undoable()) {
                 Some(id) => self.undo_run(id),
                 None => Task::none(),
@@ -1413,15 +1483,93 @@ impl App {
                     && std::env::var_os("OBSESSION_DEV_EXIT").is_some()
                     && let Some(ws) = &self.workspace
                 {
-                    let _ = ws.tabs.layout().save(&ws.vault.root);
+                    let _ = panes::saved_layout(ws, self.mode).save(&ws.vault.root);
                 }
-                dev::update(step)
+                let scroll = self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(Note::scroll_id);
+                dev::update(step, scroll)
             }
         }
     }
 
     fn note_mut(&mut self) -> Option<&mut Note> {
         self.workspace.as_mut()?.tabs.note_mut()
+    }
+
+    /// Dev: the front tab dragged over pane `index` (left to right, top to
+    /// bottom) at `place` (a zone's word, a tab's place in the strip, or
+    /// `end`), the pointer at `at`.
+    #[cfg(debug_assertions)]
+    fn dev_drag(&self, index: usize, place: &str, at: Point) -> Option<panes::TabDrag> {
+        let ws = self.workspace.as_ref()?;
+        let id = ws.tabs.focused?;
+        let pane = *ws.panes.ordered().get(index)?;
+        let target = match panes::Zone::from_word(place) {
+            Some(zone) => panes::Target::Zone(pane, zone),
+            None => panes::Target::Strip(
+                pane,
+                place
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| ws.tabs.in_pane(pane).nth(n))
+                    .map_or(tabs::Mark::End, |t| tabs::Mark::Before(t.id)),
+            ),
+        };
+        Some(panes::TabDrag { id, start: None, at, moving: true, target: Some(target) })
+    }
+
+    /// A Live message from another pane's page that doesn't take the focus
+    /// (it scrolled, pictures came into view): handled on that note.
+    fn behind_live(&mut self, id: TabId, message: live::Message) -> Task<Message> {
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        if let Some(note) = ws.tabs.get_mut(id).and_then(|t| t.note.as_mut()) {
+            let _ = note.live_message(message, ws.team.as_ref());
+        }
+        self.mirror_behind(id)
+    }
+
+    /// The wheel over another pane's Source editor.
+    fn behind_scroll(&mut self, id: TabId, action: iced::widget::text_editor::Action) -> Task<Message> {
+        let Some(ws) = &mut self.workspace else {
+            return Task::none();
+        };
+        if let Some(note) = ws.tabs.get_mut(id).and_then(|t| t.note.as_mut()) {
+            let _ = note.perform(action, ws.team.as_ref());
+        }
+        self.mirror_behind(id)
+    }
+
+    /// Split mode in another pane: its read-only view follows its editor.
+    fn mirror_behind(&mut self, id: TabId) -> Task<Message> {
+        let Some(note) = self.workspace.as_mut().and_then(|ws| ws.tabs.get_mut(id)).and_then(|t| t.note.as_mut()) else {
+            return Task::none();
+        };
+        match (note.take_mirror_scroll(), note.scroll_id()) {
+            (Some(y), Some(scroll)) => operation::scroll_to(scroll, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
+            _ => Task::none(),
+        }
+    }
+
+    /// Focuses the open note's Live editor (if it's in Live or Reading).
+    fn focus_editor(&self) -> Task<Message> {
+        match self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(Note::editor_id) {
+            Some(id) => operation::focus(id),
+            None => Task::none(),
+        }
+    }
+
+    /// Scrolls the open note's Live view (or Split's mirror) to `y`.
+    fn scroll_page(&self, y: f32) -> Task<Message> {
+        match self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(Note::scroll_id) {
+            Some(id) => operation::scroll_to(id, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
+            None => Task::none(),
+        }
+    }
+
+    /// Scrolls the Live view to its top (a note just opened in the page).
+    fn scroll_top(&self) -> Task<Message> {
+        self.scroll_page(0.0)
     }
 
     fn set_mode(&mut self, mode: Mode) -> Task<Message> {
@@ -1431,7 +1579,7 @@ impl App {
         };
         note.set_mode(mode);
         if mode == Mode::Live && note.is_live_editing() {
-            operation::focus(live::editor_id())
+            note.editor_id().map_or_else(Task::none, operation::focus)
         } else {
             Task::none()
         }
@@ -1490,7 +1638,7 @@ impl App {
         }
         let timers = start_timers(id, performed.timers);
         if focus {
-            Task::batch([timers, operation::focus(live::editor_id())])
+            Task::batch([timers, self.focus_editor()])
         } else {
             timers
         }
@@ -2756,7 +2904,7 @@ impl App {
         }
         let tab = match target {
             Target::NewTab => {
-                let id = ws.tabs.add();
+                let id = ws.tabs.add(ws.panes.focus);
                 if let Some(tab) = ws.tabs.get_mut(id) {
                     tab.preview = false;
                 }
@@ -2765,11 +2913,14 @@ impl App {
             Target::Auto => match front {
                 // A preview or empty tab in front takes it.
                 Some(t) if t.preview || t.note.is_none() => t.id,
-                // Else the preview tab, wherever it is, or a new one.
-                _ => match ws.tabs.list.iter().find(|t| t.preview) {
-                    Some(t) => t.id,
-                    None => ws.tabs.add(),
-                },
+                // Else the pane's preview tab, wherever it is, or a new one.
+                _ => {
+                    let preview = ws.tabs.in_pane(ws.panes.focus).find(|t| t.preview).map(|t| t.id);
+                    match preview {
+                        Some(id) => id,
+                        None => ws.tabs.add(ws.panes.focus),
+                    }
+                }
             },
         };
         if ws.tabs.get(tab).and_then(Tab::rel) == Some(&*rel) {
@@ -2782,7 +2933,7 @@ impl App {
         let load = self.load_in_front(rel.clone(), Visit::New);
         let place = match jump {
             Some(_) => self.jump(&rel, jump),
-            None => scroll_top(),
+            None => self.scroll_top(),
         };
         Task::batch([save, load, place])
     }
@@ -2882,8 +3033,16 @@ impl App {
         let Some(ws) = &self.workspace else {
             return Task::none();
         };
-        if ws.tabs.focused == Some(id) || ws.tabs.get(id).is_none() {
+        let Some(pane) = ws.tabs.get(id).map(|t| t.pane) else {
             return Task::none();
+        };
+        if ws.tabs.focused == Some(id) {
+            return Task::none();
+        }
+        // In another pane: that pane takes the focus first.
+        if pane != ws.panes.focus {
+            let focus = self.focus_pane(pane);
+            return Task::batch([focus, self.focus_tab(id)]);
         }
         let save = self.save_now();
         self.save_views();
@@ -2944,10 +3103,10 @@ impl App {
         self.refresh_links();
         self.rebuild_graph();
         let scroll = match scroll {
-            Some(y) => operation::scroll_to(live::scroll_id(), iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
+            Some(y) => self.scroll_page(y),
             None => Task::none(),
         };
-        let focus = if focus { operation::focus(live::editor_id()) } else { Task::none() };
+        let focus = if focus { self.focus_editor() } else { Task::none() };
         Task::batch([scroll, focus])
     }
 
@@ -2957,8 +3116,11 @@ impl App {
         let Some(ws) = &self.workspace else {
             return Task::none();
         };
-        if ws.tabs.get(id).is_none() {
+        let Some(pane) = ws.tabs.get(id).map(|t| t.pane) else {
             return Task::none();
+        };
+        if pane != ws.panes.focus {
+            return self.close_behind(id, pane);
         }
         let front = ws.tabs.focused == Some(id);
         let save = if front {
@@ -2982,6 +3144,10 @@ impl App {
             return save;
         }
         ws.tabs.focused = next;
+        // Its pane's last tab: the pane closes, unless it's the only one.
+        if let Some(load) = self.close_empty_focus() {
+            return Task::batch([save, load]);
+        }
         Task::batch([save, self.show_tab()])
     }
 
@@ -2990,7 +3156,7 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Task::none();
         };
-        let id = ws.tabs.add();
+        let id = ws.tabs.add(ws.panes.focus);
         self.focus_tab(id)
     }
 
@@ -3014,7 +3180,7 @@ impl App {
             };
             if ws.vault.note(&rel).is_some() {
                 let load = self.load_in_front(rel, if forward { Visit::Forward } else { Visit::Back });
-                return Task::batch([load, scroll_top()]);
+                return Task::batch([load, self.scroll_top()]);
             }
         }
     }
@@ -3044,35 +3210,6 @@ impl App {
             tabs::Message::Back => self.go_back(false),
             tabs::Message::Forward => self.go_back(true),
         }
-    }
-
-    /// Opens the tabs saved in `.obsessed/workspace.txt` (notes gone since
-    /// leave them empty), each parked but the focused one.
-    fn restore_tabs(&mut self) -> Task<Message> {
-        let mode = self.mode;
-        let Some(ws) = &mut self.workspace else {
-            return Task::none();
-        };
-        let mut layout = Layout::load(&ws.vault.root);
-        layout.retain_existing(|rel| ws.vault.note(rel).is_some());
-        let ids = ws.tabs.restore(&layout);
-        for (id, entry) in ids.iter().zip(&layout.tabs) {
-            let Some(rel) = &entry.rel else { continue };
-            let Ok(text) = ws.store.pin(rel).and_then(|()| ws.store.get(rel).map(str::to_owned)) else { continue };
-            self.next_note_id += 1;
-            let mut note = Note::new(self.next_note_id, rel.as_str().into(), &text, mode, ws.team.as_ref());
-            note.park();
-            if let Some(tab) = ws.tabs.get_mut(*id) {
-                tab.note = Some(note);
-            }
-        }
-        ws.tabs.focused = ids.get(layout.focus).copied();
-        if let Some(note) = ws.tabs.note()
-            && nodes::is_graph(&note.rel)
-        {
-            self.show_graph = true;
-        }
-        self.show_tab()
     }
 
     /// Opens a note and shows a line or a `#heading`/`^block` in it.
@@ -4050,7 +4187,7 @@ impl App {
     /// Used when closing: write on this thread so nothing is lost.
     fn save_blocking(&mut self) {
         let Some(ws) = &mut self.workspace else { return };
-        let _ = ws.tabs.layout().save(&ws.vault.root);
+        let _ = panes::saved_layout(ws, self.mode).save(&ws.vault.root);
         if let Some(note) = ws.tabs.note_mut() {
             if note.unsynced {
                 ws.store.set(&note.rel, note.text());
@@ -4093,12 +4230,15 @@ impl App {
             note.refresh_preview_if_stale();
         }
         let id = note.id;
+        let (editor_id, scroll_id) = (note.editor_id(), note.scroll_id());
         if outcome.performed.message.is_some() {
             self.status = outcome.performed.message;
         }
         let mut tasks = vec![start_timers(id, outcome.performed.timers)];
-        if outcome.focus {
-            tasks.push(operation::focus(live::editor_id()));
+        if outcome.focus
+            && let Some(editor_id) = editor_id
+        {
+            tasks.push(operation::focus(editor_id));
         }
         if outcome.settle {
             tasks.push(Task::perform(
@@ -4106,11 +4246,10 @@ impl App {
                 |()| Message::Settle,
             ));
         }
-        if let Some(dy) = outcome.scroll {
-            tasks.push(operation::scroll_by(
-                live::scroll_id(),
-                iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: dy },
-            ));
+        if let Some(dy) = outcome.scroll
+            && let Some(scroll_id) = scroll_id
+        {
+            tasks.push(operation::scroll_by(scroll_id, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: dy }));
         }
         if outcome.edge_step {
             tasks.push(Task::perform(timer::after(live::EDGE_STEP), |()| {
@@ -4804,10 +4943,22 @@ impl App {
         } else {
             Subscription::none()
         };
+        // Only while a tab is held by its title: the pointer anywhere.
+        let tab_held = if self.tab_drag.is_some() {
+            event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::Pane(panes::Message::DragMove(position)))
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             watch,
             pointer,
             resizing,
+            tab_held,
             event::listen_with(shortcut_from_event).map(Message::Shortcut),
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(|event, _, _| match event {
@@ -4877,104 +5028,7 @@ impl App {
                     .into()
                 };
 
-                let body: Element<'_, Message> = match ws.tabs.note() {
-                    None => container(
-                        text("Pick a note on the left, or press Ctrl+P.")
-                            .color(theme::MUTED),
-                    )
-                    .center(Fill)
-                    .into(),
-                    Some(note) => {
-                        let editor = || {
-                            note.view_editor().map(|editor| -> Element<'_, Message> {
-                                right_click::right_click(
-                                    editor.map(|event| match event {
-                                        note::SourceEvent::Action(action) => Message::Edit(action),
-                                        note::SourceEvent::Complete => Message::CompleteMention(None),
-                                    }),
-                                    Message::EditorRightClick,
-                                )
-                                .into()
-                            })
-                        };
-                        let graph = self.graph.as_ref().filter(|_| self.show_graph).map(|g| {
-                            let canvas = match &self.editor {
-                                Some(editor) => editor.view().map(Message::Editor),
-                                None => g.view().map(Message::Graph),
-                            };
-                            // Always two layers, so the canvas keeps its pan
-                            // and zoom whether or not the bar has buttons.
-                            stack![canvas, self.view_graph_bar(ws, note)].into()
-                        });
-                        let body = match self.mode {
-                            _ if graph.is_some() => graph,
-                            Mode::Live | Mode::Reading => {
-                                note.view_live(&self.pictures).map(|view| view.map(Message::Live))
-                            }
-                            Mode::Source => editor(),
-                            Mode::Split => editor().map(|editor| {
-                                let mirror: Element<'_, Message> = match note.view_mirror(&self.pictures) {
-                                    Some(view) => view.map(Message::Live),
-                                    None => Space::new().into(),
-                                };
-                                row![
-                                    container(editor).width(Fill),
-                                    rule::vertical(1),
-                                    container(mirror).width(Fill),
-                                ]
-                                .into()
-                            }),
-                        };
-                        // set_mode keeps the note's body in step with the
-                        // mode, so this is only a fallback.
-                        body.unwrap_or_else(|| Space::new().into())
-                    }
-                };
-
-                // What the page sends is tagged with its tab.
-                let body = match ws.tabs.focused {
-                    Some(id) => body.map(move |m| Message::InTab(id, Box::new(m))),
-                    None => body,
-                };
-                let page = container(body).style(theme::page).width(Fill).height(Fill);
-                // `@name` suggestions, at the bottom of the page.
-                let page: Element<'_, Message> = match &self.completion {
-                    Some(c) if !c.matches.is_empty() => {
-                        let mut list = column![
-                            text(format!("@{}…  Tab picks the first, or click", c.typed))
-                                .size(11)
-                                .color(theme::FAINT)
-                        ]
-                        .spacing(2);
-                        for (k, (key, name, role)) in c.matches.iter().enumerate() {
-                            list = list.push(
-                                button(
-                                    row![
-                                        text(format!("@{key}")).size(theme::SMALL).color(theme::MENTION),
-                                        text(name.clone()).size(theme::SMALL).color(theme::TEXT),
-                                        text(role.clone()).size(theme::SMALL).color(theme::MUTED),
-                                    ]
-                                    .spacing(10),
-                                )
-                                .on_press(Message::CompleteMention(Some(key.clone())))
-                                .padding([3, 8])
-                                .width(Fill)
-                                .style(theme::row(k == 0)),
-                            );
-                        }
-                        let popup = container(list).padding(8).width(iced::Length::Fixed(380.0)).style(theme::popup);
-                        stack![
-                            page,
-                            container(popup).align_bottom(Fill).padding(iced::Padding::new(16.0).left(24.0)),
-                        ]
-                        .into()
-                    }
-                    // Always a stack, so the editor keeps its place in the
-                    // widget tree (and its focus) when suggestions appear.
-                    _ => stack![page].into(),
-                };
-                // The tab strip, always there above the page.
-                let page = column![ws.tabs.view().map(Message::Tab), page];
+                let page = self.view_panes(ws);
                 // Hidden, the tree and its edge stay in the layout at no
                 // width (their own widths are 0): the same widgets in the
                 // same places, so the page keeps its scroll and focus. (A
@@ -5000,6 +5054,9 @@ impl App {
             && let Some(over) = ws.tree.overlay(&ws.vault, self.window)
         {
             return stack![main, over.map(Message::Sidebar)].into();
+        }
+        if let Some(label) = self.view_drag_label() {
+            return stack![main, label].into();
         }
         if let Some(switcher) = &self.vault_switcher {
             return stack![main, switcher.view().map(Message::VaultSwitcher)].into();
@@ -5090,10 +5147,82 @@ impl App {
     /// The graph's own tools, in a small bar in the graph's top-left corner
     /// (the top toolbar is the same for notes and graphs). In the function
     /// editor only the run button shows.
-    fn view_graph_bar<'a>(&'a self, ws: &'a Workspace, note: &'a Note) -> Element<'a, Message> {
+    /// What a pane's page shows for its front note: the graph (or the
+    /// function editor over it) if `graph`, else the note in `mode`.
+    fn view_body<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        note: &'a Note,
+        mode: Mode,
+        graph: Option<&'a graph::Graph>,
+        editor: Option<&'a Editor>,
+    ) -> Element<'a, Message> {
+        let source = || {
+            note.view_editor().map(|editor| -> Element<'_, Message> {
+                right_click::right_click(
+                    editor.map(|event| match event {
+                        note::SourceEvent::Action(action) => Message::Edit(action),
+                        note::SourceEvent::Complete => Message::CompleteMention(None),
+                    }),
+                    Message::EditorRightClick,
+                )
+                .into()
+            })
+        };
+        let graph = graph.map(|g| {
+            let canvas = match editor {
+                Some(editor) => editor.view().map(Message::Editor),
+                None => g.view().map(Message::Graph),
+            };
+            // Always two layers, so the canvas keeps its pan and zoom
+            // whether or not the bar has buttons.
+            stack![canvas, self.view_graph_bar(ws, note, editor.is_some())].into()
+        });
+        let body = match mode {
+            _ if graph.is_some() => graph,
+            Mode::Live | Mode::Reading => note.view_live(&self.pictures).map(|view| view.map(Message::Live)),
+            Mode::Source => source(),
+            Mode::Split => source().map(|editor| {
+                let mirror: Element<'_, Message> = match note.view_mirror(&self.pictures) {
+                    Some(view) => view.map(Message::Live),
+                    None => Space::new().into(),
+                };
+                row![container(editor).width(Fill), rule::vertical(1), container(mirror).width(Fill)].into()
+            }),
+        };
+        // set_mode keeps the note's body in step with the mode, so this is
+        // only a fallback.
+        body.unwrap_or_else(|| Space::new().into())
+    }
+
+    /// `@name` suggestions, for the bottom of the focused page.
+    fn view_completion(&self) -> Option<Element<'_, Message>> {
+        let c = self.completion.as_ref().filter(|c| !c.matches.is_empty())?;
+        let mut list = column![text(format!("@{}…  Tab picks the first, or click", c.typed)).size(11).color(theme::FAINT)].spacing(2);
+        for (k, (key, name, role)) in c.matches.iter().enumerate() {
+            list = list.push(
+                button(
+                    row![
+                        text(format!("@{key}")).size(theme::SMALL).color(theme::MENTION),
+                        text(name.clone()).size(theme::SMALL).color(theme::TEXT),
+                        text(role.clone()).size(theme::SMALL).color(theme::MUTED),
+                    ]
+                    .spacing(10),
+                )
+                .on_press(Message::CompleteMention(Some(key.clone())))
+                .padding([3, 8])
+                .width(Fill)
+                .style(theme::row(k == 0)),
+            );
+        }
+        let popup = container(list).padding(8).width(iced::Length::Fixed(380.0)).style(theme::popup);
+        Some(container(popup).align_bottom(Fill).padding(iced::Padding::new(16.0).left(24.0)).into())
+    }
+
+    fn view_graph_bar<'a>(&'a self, ws: &'a Workspace, note: &'a Note, editor_open: bool) -> Element<'a, Message> {
         use icons::{Icon, tool_icon, tool_icon_with};
         let mut bar = row![].spacing(2).align_y(iced::Center);
-        if self.editor.is_none() {
+        if !editor_open {
             bar = bar
                 .push(tool_icon(Icon::FilePlus, "Add a node: a note on the graph", Message::AddNode))
                 .push(tool_icon(Icon::Function, "Add a function node", Message::AddFunctionNode))
@@ -5124,7 +5253,7 @@ impl App {
                 &format!("Run {stale} out-of-date {functions}"),
             ));
         }
-        let empty = self.editor.is_some() && stale == 0;
+        let empty = editor_open && stale == 0;
         // Opaque: a click between the buttons doesn't reach the cards under
         // it. Only the bar itself; the rest of the canvas stays live.
         let bar: Element<'_, Message> = if empty {
@@ -5328,10 +5457,6 @@ fn load_library(ws: &mut Workspace, graph_text: &str) -> Library {
     }
 }
 
-/// Scrolls the Live view to its top (a note just opened in the page).
-fn scroll_top() -> Task<Message> {
-    operation::scroll_to(live::scroll_id(), iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 })
-}
 
 fn start_timers(id: u64, timers: Vec<(Timer, std::time::Duration)>) -> Task<Message> {
     Task::batch(timers.into_iter().map(|(timer, delay)| {

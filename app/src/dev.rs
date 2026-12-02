@@ -9,7 +9,12 @@
 //! - `OBSESSION_DEV_TAB=new;open,a.md;ctrlopen,b.md;select,0;next;prev;close;
 //!   back;forward;keep;follow,wiki:a#b;type,text;wait,ms` tab actions, one every 150 ms from 500 ms
 //!   (`wait` adds a pause); `open` opens as a click does, `ctrlopen` as a
-//!   Ctrl+click
+//!   Ctrl+click; `drop,1,right` drops the front tab as a drag would on pane
+//!   1 (left to right, top to bottom) at `center`, `left`, `right`, `top`,
+//!   `bottom`, or among its tabs before tab `N` (or at `end`); `pane,1`
+//!   gives pane 1 the focus; `resize,0.3` drags the first divider there;
+//!   `held,1,right,640,300` shows the front tab mid-drag over pane 1 at
+//!   that place with the pointer at (640, 300), without dropping it
 //! - `OBSESSION_DEV_NOPARK=1`  tabs off screen keep their drawn view (to
 //!   measure what parking saves)
 //! - `OBSESSION_DEV_FIND=query`  open the quick switcher with a query
@@ -70,6 +75,16 @@ pub enum Step {
     Open(String, bool),
     /// Bring the tab at this place in the strip to the front.
     SelectTab(usize),
+    /// Drop the front tab on a pane (by its place in `Panes::ordered`):
+    /// `center`, an edge, a tab's place in its strip, or `end`.
+    DropTab(usize, String),
+    /// Give the pane at this place the focus.
+    FocusPane(usize),
+    /// Move the first divider to this ratio.
+    Resize(f32),
+    /// Show the front tab mid-drag: over a pane (as `DropTab`), the
+    /// pointer at this point.
+    Held(usize, String, f32, f32),
 }
 
 fn later(ms: u64, message: Message) -> Task<Message> {
@@ -119,6 +134,22 @@ pub fn after_scan(app: &mut App) -> Task<Message> {
                 "follow" => Message::Dev(Step::Follow(arg.to_owned())),
                 "ctrlopen" => Message::Dev(Step::Open(arg.to_owned(), true)),
                 "select" => Message::Dev(Step::SelectTab(arg.parse().unwrap_or(0))),
+                "drop" => {
+                    let (pane, place) = arg.split_once(',').unwrap_or((arg, "center"));
+                    Message::Dev(Step::DropTab(pane.parse().unwrap_or(0), place.to_owned()))
+                }
+                "pane" => Message::Dev(Step::FocusPane(arg.parse().unwrap_or(0))),
+                "resize" => Message::Dev(Step::Resize(arg.parse().unwrap_or(0.5))),
+                "held" => {
+                    let parts: Vec<&str> = arg.split(',').collect();
+                    let num = |i: usize| parts.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.0);
+                    Message::Dev(Step::Held(
+                        parts.first().and_then(|v| v.parse().ok()).unwrap_or(0),
+                        parts.get(1).unwrap_or(&"center").to_string(),
+                        num(2),
+                        num(3),
+                    ))
+                }
                 "middle" => match arg.parse::<usize>().ok().and_then(|i| app.workspace.as_ref()?.tabs.list.get(i).map(|t| t.id)) {
                     Some(id) => Message::Tab(T::Close(id)),
                     None => continue,
@@ -522,13 +553,18 @@ fn live_script(script: &str) -> Vec<Message> {
     out
 }
 
-pub fn update(step: Step) -> Task<Message> {
+/// `scroll`: the open note's Live page, for `ScrollView`.
+pub fn update(step: Step, scroll: Option<iced::widget::Id>) -> Task<Message> {
     match step {
-        Step::Later(_) | Step::Follow(_) | Step::AddNode(_) | Step::UndoRun | Step::Open(..) | Step::SelectTab(_) => Task::none(),
-        Step::ScrollView(y) => iced::widget::operation::scroll_to(
-            crate::live::scroll_id(),
-            iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-        ),
+        Step::Later(_) | Step::Follow(_) | Step::AddNode(_) | Step::UndoRun | Step::Open(..) | Step::SelectTab(_)
+        | Step::DropTab(..)
+        | Step::FocusPane(_)
+        | Step::Resize(_)
+        | Step::Held(..) => Task::none(),
+        Step::ScrollView(y) => match scroll {
+            Some(id) => iced::widget::operation::scroll_to(id, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
+            None => Task::none(),
+        },
         Step::Shot(shot) => {
             if let Ok(path) = std::env::var("OBSESSION_DEV_SHOT")
                 && let Err(error) = write_bmp(&path, &shot) {
