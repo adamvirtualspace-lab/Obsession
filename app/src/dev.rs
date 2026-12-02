@@ -4,6 +4,14 @@
 //! Environment variables, read after a vault is opened:
 //! - `OBSESSION_DEV_OPEN=anim/sh040.md`  open a note
 //! - `OBSESSION_DEV_MODE=live|source|split|reading`
+//! - `OBSESSION_DEV_TABS=a.md;b.md` open each in a new tab (after `OPEN`);
+//!   a number instead opens that many of the vault's first notes
+//! - `OBSESSION_DEV_TAB=new;open,a.md;ctrlopen,b.md;select,0;next;prev;close;
+//!   back;forward;keep;follow,wiki:a#b;type,text;wait,ms` tab actions, one every 150 ms from 500 ms
+//!   (`wait` adds a pause); `open` opens as a click does, `ctrlopen` as a
+//!   Ctrl+click
+//! - `OBSESSION_DEV_NOPARK=1`  tabs off screen keep their drawn view (to
+//!   measure what parking saves)
 //! - `OBSESSION_DEV_FIND=query`  open the quick switcher with a query
 //! - `OBSESSION_DEV_VSEARCH=ms;query[;downs]`  open vault search after `ms`, type
 //!   `query` after another `ms` (then press Down `downs` times), close it after
@@ -58,6 +66,10 @@ pub enum Step {
     AddNode(String),
     /// Undo the newest run.
     UndoRun,
+    /// Open a note as a click does (`false`) or a Ctrl+click.
+    Open(String, bool),
+    /// Bring the tab at this place in the strip to the front.
+    SelectTab(usize),
 }
 
 fn later(ms: u64, message: Message) -> Task<Message> {
@@ -80,6 +92,55 @@ pub fn after_scan(app: &mut App) -> Task<Message> {
     }
     if let Some(rel) = var("OBSESSION_DEV_OPEN") {
         tasks.push(app.open(rel.into_boxed_str()));
+    }
+    if let Some(list) = var("OBSESSION_DEV_TABS") {
+        let rels: Vec<String> = match list.parse::<usize>() {
+            Ok(n) => app.workspace.as_ref().map_or_else(Vec::new, |ws| ws.vault.notes().take(n).map(|e| e.rel.to_string()).collect()),
+            Err(_) => list.split(';').map(str::to_owned).collect(),
+        };
+        for rel in rels {
+            tasks.push(app.open_in(rel.into_boxed_str(), crate::Target::NewTab, None));
+        }
+    }
+    if let Some(script) = var("OBSESSION_DEV_TAB") {
+        use crate::{Shortcut as S, tabs::Message as T};
+        let mut delay = 500;
+        for action in script.split(';') {
+            let (word, arg) = action.split_once(',').unwrap_or((action, ""));
+            let message = match word {
+                "new" => Message::Shortcut(S::NewTab),
+                "close" => Message::Shortcut(S::CloseTab),
+                "next" => Message::Shortcut(S::CycleTab(true)),
+                "prev" => Message::Shortcut(S::CycleTab(false)),
+                "back" => Message::Shortcut(S::History(false)),
+                "forward" => Message::Shortcut(S::History(true)),
+                "keep" => Message::Dev(Step::SelectTab(usize::MAX)),
+                "open" => Message::Dev(Step::Open(arg.to_owned(), false)),
+                "follow" => Message::Dev(Step::Follow(arg.to_owned())),
+                "ctrlopen" => Message::Dev(Step::Open(arg.to_owned(), true)),
+                "select" => Message::Dev(Step::SelectTab(arg.parse().unwrap_or(0))),
+                "middle" => match arg.parse::<usize>().ok().and_then(|i| app.workspace.as_ref()?.tabs.list.get(i).map(|t| t.id)) {
+                    Some(id) => Message::Tab(T::Close(id)),
+                    None => continue,
+                },
+                "wait" => {
+                    delay += arg.parse::<u64>().unwrap_or(500);
+                    continue;
+                }
+                // Typed into the Source editor (`OBSESSION_DEV_MODE=source`).
+                "type" => {
+                    for ch in arg.chars() {
+                        let edit = iced::widget::text_editor::Edit::Insert(ch);
+                        tasks.push(later(delay, Message::Edit(iced::widget::text_editor::Action::Edit(edit))));
+                        delay += 20;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            tasks.push(later(delay, message));
+            delay += 150;
+        }
     }
     if let Some(query) = var("OBSESSION_DEV_FIND") {
         tasks.push(app.shortcut(crate::Shortcut::QuickSwitch));
@@ -397,7 +458,7 @@ fn live_script(script: &str) -> Vec<Message> {
 
 pub fn update(step: Step) -> Task<Message> {
     match step {
-        Step::Later(_) | Step::Follow(_) | Step::AddNode(_) | Step::UndoRun => Task::none(),
+        Step::Later(_) | Step::Follow(_) | Step::AddNode(_) | Step::UndoRun | Step::Open(..) | Step::SelectTab(_) => Task::none(),
         Step::ScrollView(y) => iced::widget::operation::scroll_to(
             crate::live::scroll_id(),
             iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },

@@ -212,6 +212,9 @@ pub struct Live {
     editor_pressed: bool,
     /// `@name` suggestions are showing: Tab completes.
     pub completing: bool,
+    /// In a tab that isn't on screen: only the text is kept, nothing drawn
+    /// (`park` / `unpark`).
+    parked: bool,
 }
 
 impl Live {
@@ -241,6 +244,7 @@ impl Live {
             goal: None,
             editor_pressed: false,
             completing: false,
+            parked: false,
         };
         live.rebuild(format);
         live
@@ -248,6 +252,9 @@ impl Live {
 
     /// Re-draws every line (after a status format change).
     pub fn rebuild(&mut self, format: &Format) {
+        if self.parked {
+            return;
+        }
         self.blocks = live::blocks(self.doc.lines());
         self.roles = roles(&self.blocks, self.doc.len(), self.doc.lines());
         self.rendered = (0..self.doc.len())
@@ -256,6 +263,37 @@ impl Live {
         self.heights = (0..self.doc.len()).map(|_| Cell::new(0.0)).collect();
         self.estimates = (0..self.doc.len()).map(|_| Cell::new(0.0)).collect();
         self.picture_heights = (0..self.doc.len()).map(|_| Cell::new(0.0)).collect();
+    }
+
+    /// Drops everything drawn (lines, measured heights, the block editor),
+    /// keeping the text and the scroll offset: for a tab that isn't on
+    /// screen. Edits to the text still work (`reload`); `unpark` draws it
+    /// again.
+    pub fn park(&mut self) {
+        self.parked = true;
+        self.active = None;
+        self.content = text_editor::Content::new();
+        self.blocks = Vec::new();
+        self.roles = Vec::new();
+        self.rendered = Vec::new();
+        self.heights = Vec::new();
+        self.estimates = Vec::new();
+        self.picture_heights = Vec::new();
+        self.drag = None;
+        self.kept = None;
+        self.pointer = None;
+        self.edge_scrolling = false;
+        self.editor_pressed = false;
+    }
+
+    /// Draws a parked view again. Returns its scroll offset, for the page
+    /// to be scrolled back there.
+    pub fn unpark(&mut self, format: &Format) -> Option<f32> {
+        if !std::mem::take(&mut self.parked) {
+            return None;
+        }
+        self.rebuild(format);
+        Some(self.scroll.0)
     }
 
     /// Replaces the whole text without editing it (Split's mirror).

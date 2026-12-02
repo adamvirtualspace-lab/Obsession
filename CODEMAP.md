@@ -51,6 +51,7 @@ live in `C:\dev\cargo` and `C:\dev\target`.
 | `runner.rs` | 560 | `Index::build(vault, graphs, saved)` → `jobs: Vec<Job>` (`Job { graph, line, function, checked, params, ports }`), `affected(changed)`, `files()`, `reads(rel)`, `find(graph, line)`. `run(index, files, start, team)` → `Outcome { texts, changes, ran, blocked, warnings }` (chains, loop guard), `pending` (out of date), `apply` / `revert` (`Change { rel, line, old, new, by }`), `params_from`, `end_kind`. |
 | `crew.rs` | 510 | `Member { key, rel, name, role, portrait, color, skills, bot, exists }`, `card(rel, text)`, `is_card(rel, folder)`, `seats(folder, entries)` (notes and people's folders), `new_card_rel`, `key_of`, `folder_setting` / `frontmatter_value` / `set_frontmatter` (`crew:` in `_settings.md`), `template`, `mentions(line)`, `task_mentions(text)`, `add_mention(line, name)`, `badges(counts)` → `Badge::{Overloaded, Powerhouse}`, `initials`. |
 | `log.rs` | 250 | `.obsessed/log/`: `Record { id, time, kind: Kind::{Run, Outside}, summary, changes, undone }`, `append` (keeps 500), `load`, `mark_undone`, `ensure` (folder + `.gitignore`). |
+| `workspace.rs` | 210 | `.obsessed/workspace.txt`: `Layout { tabs: Vec<TabEntry { rel, back, forward, preview }>, focus }` (`parse`, `to_text`, `retain_existing`, `load`, `save` (only if the text changes)). Unknown lines are skipped (room for item 4's panes). |
 | `views.rs` | 263 | `.obsessed/views.txt`: `Views` (`parse`, `to_text`, `get`, `set` (marks dirty only on a real change), `prune`, `rename`, `move_view` (a renamed function's view), `load`, `save` (only if dirty)), `View { x, y, zoom }` (the graph point in the middle of the canvas), `graph_key(rel)`, `function_key(file, name)`. |
 | `func/edit.rs` | 507 | Editor changes as one-line edits: `set_pos`, `set_arg`, `args_for`, `add_step`, `remove_step`, `add_header`, `remove_line`, `fresh_id`, `wire_call`, `rename(text, block, new, heading)` (the `fn` line, and the `## Name` heading in `_funct.md`), `rename_step` + `check_step_rename` (a step's id and the inputs that read it), `set_entry_pos` (the inputs node's place). |
 
@@ -58,7 +59,7 @@ live in `C:\dev\cargo` and `C:\dev\target`.
 
 | File | Lines | Holds |
 |---|---|---|
-| `main.rs` | 4956 | `App` (state), `Message`, `Workspace { vault: Arc<Vault>, store, tree, note, team, links, … }`. `update` → `handle`; `view`, `view_toolbar` (the same for notes and graphs), `view_graph_bar` (the graph's own tools, an `opaque` bar over the canvas), `view_status`; `subscription` (keys, window); `shortcut_from_event` → `Shortcut` (Escape always arrives, even from a focused text box; Tab only when no widget used it). `view` always returns a `stack!` (one layer when no popup is open) and the page is always a `stack!` too, so widgets keep their focus and scroll when a popup or the `@name` suggestions appear. See the flows below for which methods do what. |
+| `main.rs` | 5260 | `App` (state), `Message`, `Workspace { vault: Arc<Vault>, store, tree, note, team, links, … }`. `update` → `handle`; `view`, `view_toolbar` (the same for notes and graphs), `view_graph_bar` (the graph's own tools, an `opaque` bar over the canvas), `view_status`; `subscription` (keys, window); `shortcut_from_event` → `Shortcut` (Escape always arrives, even from a focused text box; Tab only when no widget used it). `view` always returns a `stack!` (one layer when no popup is open) and the page is always a `stack!` too, so widgets keep their focus and scroll when a popup or the `@name` suggestions appear. See the flows below for which methods do what. |
 | `note.rs` | 1168 | `Note`: the open note in a `Mode` (Live, Source, Split, Reading), its format, history and autosave `Timer`s. `text()`, `apply_text(text)` (undoable replace; returns timers), `perform`, `jump_to`, `set_mode` (a new `Live` or Split mirror gets the note's link states, so unknown `@names` stay amber). `@` autocomplete: `mention_prefix`, `set_completing`, `complete_mention`; the Source editor sends `SourceEvent::{Action, Complete}`. Selecting in the Live view on screen (the note's or Split's mirror): `live_dragging` (the app then subscribes to the pointer), `selection_text` (Reading's Ctrl+C, `Shortcut::Copy`), `clear_selection` (Escape); `LiveOutcome::edge_step` asks for the next `live::Message::EdgeScroll`. |
 | `live.rs` | 1848 | Live Preview widget state: drawn blocks plus the active block's small editor; caret, selection by dragging, keys (`goal`: the column Up/Down aim for). Selecting: `press` → `drag_to` / `drag_head` → `release` (editable: `select` opens the covered blocks; read-only: `kept`, `selection_text`, `clear_selection`); at the page's edges `pointer` → `edge_scroll` (`EDGE`, `EDGE_STEP`). Heights: measured (`heights`) or estimated (`estimates`, `estimate` → `wrapped_rows` with `advance`, at `text_column`; table rows measured by their tallest cell), cleared on a width change in `scrolled`. Pictures: `picture_column` (a `PictureColumn` under the line, or alone for a line of only pictures), `picture_heights` in `line_height`, `pictures_near` (what `view` builds), `Message::PicturesShown`. |
 | `pictures.rs` | 575 | Pictures in notes: `Pictures` (decoded by `Key { rel, width }`, 64 MB `BUDGET`, `want` / `loaded` / `trim` / `forget`, the open note's targets, `decode_width`, scale factor), `decode` (off-thread, two at a time, EXIF, shrunk to the width drawn), `PictureColumn` widget. |
@@ -68,6 +69,7 @@ live in `C:\dev\cargo` and `C:\dev\target`.
 | `right_click.rs` | 235 | Wrapper reporting where a right-click landed. |
 | `status_menu.rs` | 85 | Right-click status menu. |
 | `sidebar.rs` | 170 | File tree as a virtual list (`Tree`; `rename` keeps moved folders open; `view` takes its width). Right-click a note or folder: `Message::Rename`. In `main.rs`: its edge is a drag handle (`SidebarGrab` / `SidebarDrag` / `SidebarRelease`, `SIDEBAR_MIN` / `SIDEBAR_MAX`), the toolbar's `sidebar_button` hides it (`ToggleSidebar`; hidden, it stays in the layout at zero width so the page keeps its state). |
+| `tabs.rs` | 355 | `Tabs { list: Vec<Tab>, focused, hovered }`, `Tab { id: TabId, note, back, forward, preview, show_graph, editor, elsewhere }` (the last three: the front tab's live in `App`/`Workspace` and are stashed on the tab while it's behind). `note()` / `note_mut()` = the open note (focused tab's), `note_by_id` (timers), `notes_on(rel)`, `add`, `remove`, `neighbour`, `cycle`, `layout` / `restore`; `view` (the strip, after ZenNotes and Obsidian: ← →, tabs cut with … (`ellipsize`, in a `responsive`), × on the front or hovered tab, dividers between unlit tabs, italic preview, the path in a tooltip, +), `Message::{Select, Close, Keep, Hover, New, Back, Forward}`. |
 | `switcher.rs` | 135 | Quick switcher (Ctrl+P). |
 | `find.rs` | 208 | Vault search popup (Ctrl+Shift+F): `Find` (query, results, selection), `Message::{Query, Submit, Pick, Close, Scrolled}`. Results are a virtual list (`ROW`, `PITCH`: only rows on screen); Up/Down scroll the selection into view. |
 | `new_note.rs` | 125 | New-note box (Ctrl+N), also the rename box for a note (F2) or a folder (`Purpose::{New, Rename, RenameFolder}`). |
@@ -88,9 +90,26 @@ live in `C:\dev\cargo` and `C:\dev\target`.
 → `Workspace` created, `Tree` built, `LinkIndex::build` off-thread →
 `Message::Indexed` → `refresh_links`, `rebuild_graph`.
 
-**Opening a note.** `App::open(rel)`: `save_now` the old one, `store.pin` +
-`store.get`, `Note::new`. Closes the function editor and picker. If the note is
-a `_nodes.md`, `rebuild_graph`.
+**Opening a note.** `App::open(rel)` → `open_at(rel, jump)` → `open_in(rel,
+Target, jump)`: Ctrl held (`App::modifiers`, from `Message::Modifiers`) →
+`Target::NewTab` (kept); else `Auto`: the front tab if it's a preview or empty,
+else the preview tab, else a new preview tab. `bring_forward` (save, `leave_tab`)
+→ `load_in_front(rel, Visit)`: `store.pin` + `store.get`, `Note::new`, the old
+note onto the tab's history, unpin it; closes the editor and picker; a
+`_nodes.md` → `rebuild_graph`; then `jump` or `scroll_top`.
+
+**Tabs.** `focus_tab(id)`: `save_now`, `leave_tab` (graph dropped, editor /
+`show_graph` / `elsewhere` stashed on the tab, `Note::park`: only text,
+history and caret kept) → `show_tab` (`Note::unpark(mode)` → scroll back,
+`rebuild_graph`, `refresh_links`). `close_tab`, `new_tab`, `go_back` (skips
+notes gone), `tab_message`. Page messages come as `Message::InTab(id, msg)`
+and count only for the focused tab. A preview tab is kept once its note is
+`unsynced` (`update`) or on double-click. The same note in several tabs:
+`save_now` puts the text into the others (`replace_text`); `put_text`,
+outside changes, renames and format changes go to every tab (`notes_on`,
+`notes_mut`); `Message::Timer` finds its note in any tab (`note_by_id`).
+On scan `restore_tabs` reads `workspace.txt` (each tab parked but the
+focused one); `save_blocking` and switching vaults write it.
 
 **Pictures.** `App::update` → `want_pictures` after every message:
 `Note::pictures_near` (the Live view on screen; nothing in Source, a graph,

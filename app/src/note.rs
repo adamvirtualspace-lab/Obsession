@@ -170,6 +170,9 @@ pub struct Note {
     pub unknown: usize,
     /// `@name` suggestions are showing: Tab picks one.
     completing: bool,
+    /// In a tab that isn't on screen: the body is a parked `Live` (text
+    /// only), and this is the caret to put back when it shows again.
+    parked: Option<Option<(usize, usize)>>,
 }
 
 /// What the Source editor sends: an editor action, or Tab while `@name`
@@ -212,6 +215,7 @@ impl Note {
             frontmatter_end: 0,
             unknown: 0,
             completing: false,
+            parked: None,
         };
         note.refresh_format(team);
         note.analyze(text);
@@ -279,6 +283,78 @@ impl Note {
             self.mirror = None;
             self.sync = Sync::default();
         }
+    }
+
+    /// Drops what's drawn (a tab that goes off screen): the Live view's
+    /// lines, the Source editor's layout, Split's mirror. The text, undo
+    /// history, format and link states stay, and the text can still be
+    /// replaced (`apply_text`). `unpark` brings the view back.
+    pub fn park(&mut self) {
+        if self.parked.is_some() {
+            return;
+        }
+        // Dev: keep every tab drawn, to measure what parking saves.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("OBSESSION_DEV_NOPARK").is_some() {
+            return;
+        }
+        let cursor = match &self.body {
+            Body::Live(live) => live.active.as_ref().map(|_| live.cursor()),
+            Body::Source(content) => {
+                let p = content.cursor().position;
+                Some((p.line, p.column))
+            }
+        };
+        if let Body::Source(content) = &self.body {
+            let mut live = Live::new("", &self.format);
+            live.park();
+            live.doc = obsession_core::doc::Doc::from_text(&content.text());
+            live.links = self.statuses.links.clone();
+            self.body = Body::Live(live);
+            self.scroll.reset();
+        }
+        if let Body::Live(live) = &mut self.body {
+            live.park();
+        }
+        self.mirror = None;
+        self.sync = Sync::default();
+        self.preview_stale = true;
+        self.parked = Some(cursor);
+    }
+
+    /// Draws a parked note again in `mode`. Returns the Live view's scroll
+    /// offset to put back, if it has one.
+    pub fn unpark(&mut self, mode: Mode) -> Option<f32> {
+        let cursor = self.parked.take()?;
+        let mut scroll = None;
+        if let Body::Live(live) = &mut self.body {
+            if mode.raw() {
+                let mut content = text_editor::Content::with_text(&live.text());
+                let (line, column) = cursor.unwrap_or((0, 0));
+                let line = line.min(content.line_count().saturating_sub(1));
+                let len = content.line(line).map_or(0, |l| l.text.len());
+                content.move_to(Cursor {
+                    position: Position { line, column: column.min(len) },
+                    selection: None,
+                });
+                self.scroll.reset();
+                if self.scroll.resize(self.text_area(), &content) {
+                    self.scroll.reveal(&content, line, column.min(len));
+                }
+                self.body = Body::Source(content);
+            } else {
+                scroll = live.unpark(&self.format);
+                live.links = self.statuses.links.clone();
+                live.completing = self.completing;
+                if mode == Mode::Live
+                    && let Some((line, column)) = cursor
+                {
+                    live.activate(line, column);
+                }
+            }
+        }
+        self.set_mode(mode);
+        scroll
     }
 
     pub fn is_live_editing(&self) -> bool {

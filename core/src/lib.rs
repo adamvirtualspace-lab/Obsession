@@ -19,6 +19,7 @@
 //! - [`search`]: vault search (built on first use).
 //! - [`views`]: where you last looked in each graph and function
 //!   (`.obsessed/views.txt`).
+//! - [`workspace`]: the open tabs (`.obsessed/workspace.txt`).
 
 pub mod crew;
 pub mod doc;
@@ -37,6 +38,7 @@ pub mod store;
 pub mod syntax;
 pub mod views;
 pub mod vault;
+pub mod workspace;
 pub mod write;
 
 pub use store::Store;
