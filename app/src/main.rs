@@ -130,6 +130,11 @@ enum Message {
     /// While resizing: the pointer's x in the window.
     SidebarDrag(f32),
     SidebarRelease,
+    /// The left button went up, anywhere in the window: ends a press on a
+    /// file tree row, a drag of its edge, and a selection in Live Preview.
+    /// Always listened for, so a quick click can't let go before a listener
+    /// started by the press exists.
+    LeftUp,
     Edit(text_editor::Action),
     Timer(u64, Timer),
     Saved(SaveResult),
@@ -1153,6 +1158,17 @@ impl App {
                     self.sidebar_width = x.round().clamp(SIDEBAR_MIN, most);
                 }
                 Task::none()
+            }
+            Message::LeftUp => {
+                let mut tasks = Vec::new();
+                if self.resizing_sidebar {
+                    tasks.push(self.handle(Message::SidebarRelease));
+                }
+                if self.workspace.as_ref().is_some_and(|ws| ws.tree.holding()) {
+                    tasks.push(self.handle(Message::Sidebar(sidebar::Message::Released)));
+                }
+                tasks.push(self.handle(Message::Live(live::Message::MouseUp)));
+                Task::batch(tasks)
             }
             Message::SidebarRelease => {
                 if std::mem::take(&mut self.resizing_sidebar) {
@@ -4783,19 +4799,6 @@ impl App {
         let resizing = if self.resizing_sidebar {
             event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::SidebarDrag(position.x)),
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::SidebarRelease),
-                _ => None,
-            })
-        } else {
-            Subscription::none()
-        };
-        // Only while a file tree row is held: its release, anywhere (a
-        // click, or the end of a drag).
-        let holding = if self.workspace.as_ref().is_some_and(|ws| ws.tree.holding()) {
-            event::listen_with(|event, _, _| match event {
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                    Some(Message::Sidebar(sidebar::Message::Released))
-                }
                 _ => None,
             })
         } else {
@@ -4805,7 +4808,6 @@ impl App {
             watch,
             pointer,
             resizing,
-            holding,
             event::listen_with(shortcut_from_event).map(Message::Shortcut),
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(|event, _, _| match event {
@@ -4824,10 +4826,9 @@ impl App {
                 }
                 _ => None,
             }),
+            // The left button's release, always (see `Message::LeftUp`).
             event::listen_with(|event, _, _| match event {
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                    Some(Message::Live(live::Message::MouseUp))
-                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::LeftUp),
                 _ => None,
             }),
         ])

@@ -1432,6 +1432,19 @@ don't depend on it and go first, as the quickest visible wins.
    control like ZenNotes'), the graph's bar and the panel toggle. Size and
    colours from `theme`; hover and pressed states. Checked: every button
    still reachable by keyboard and named in its tooltip; screenshots.
+
+   ✅ **Done (December 2026)**, in a parallel worktree, merged with 2 and 3.
+   `icons.rs`: a 16 KB subset of Lucide (`app/assets/lucide/`, ISC, with
+   `subset.py` to add glyphs), `icon`, `tool_icon` / `tool_icon_with` /
+   `tool_icon_dot`, `with_tooltip`, `segments`. The toolbar: panel toggle,
+   open folder, search, new note, settings; the open note as a `folder ›
+   name` breadcrumb; the views as a Live / Source / Split / Reading pill; the
+   graph, runs and backlinks icons, blue only while their panel shows; the
+   graph's bar as icons. Thin muted icons, brighter on hover; each tooltip
+   keeps the old words and the shortcut ("Search (Ctrl+Shift+F)"). Checked
+   with screenshots and, after the merge, by mouse (tooltips, clicks).
+   Known limit: iced buttons can't take keyboard focus, so "reachable by
+   keyboard" means through their shortcuts; Settings has none.
 2. **The sidebar, polished, with a vault switcher.**
    - A slim icon rail on the left (Obsidian's ribbon): files, search,
      backlinks, graph, crew, runs, settings at the bottom; each opens its
@@ -1451,6 +1464,26 @@ don't depend on it and go first, as the quickest visible wins.
      last one), each with a coloured initial like both apps; Open folder…,
      Manage vaults (rename the shown name, remove from the list), and, after
      item 5, "Open in new window".
+
+   ✅ **Done (December 2026)**, in a parallel worktree, merged. The icon rail
+   (files, search, backlinks, graph, crew, runs; settings at the bottom;
+   `side_panel::view_rail`). A sidebar after ZenNotes: the vault's coloured
+   initial and name (⌄) open the vault menu and take drops for the root;
+   a search row (Search Ctrl+P → quick switcher, new note, new folder, sort
+   by name or newest, locate (keeps the open note in view), collapse all);
+   the tree with icons, indent guides, chevrons on hover, note counts, the
+   open note filled and outlined; drag a note or folder onto a folder to
+   move it (`rename` / `rename_folder`, links fixed); right-click: rename,
+   new note / folder here, bookmark, reveal in Explorer, delete (asked
+   first, to the Recycle Bin: `trash.rs`). BOOKMARKS (`.obsessed/
+   bookmarks.txt`, `core::bookmarks`) and TAGS (chips with counts from the
+   link index, cache version 2; a click searches) fold open and shut. The
+   vault menu (`vault_switcher.rs`): the current vault, the others to switch
+   to (missing ones marked), Rename vault… (the shown name), Close current
+   vault (the start page lists recent vaults), Add local vault…, Manage
+   vaults…; the list in `%APPDATA%\Obsession\vaults.txt` (`core::vaults`).
+   Checked by mouse after the merge: tree clicks, right-click menu, vault
+   menu, drag a graph file into a folder and back (its links unchanged).
 3. **Tabs.** Each pane has a tab strip: the open note's title, a close ×,
    an italic title for a preview tab (Obsidian opens a note in the current
    tab until it's edited or pinned). Ctrl+T new tab, Ctrl+W close, Ctrl+Tab
@@ -1467,6 +1500,29 @@ don't depend on it and go first, as the quickest visible wins.
      its drawn lines (rebuilt when it shows), so twenty tabs cost little.
    - Restored on restart from `.obsessed/workspace.txt` (tabs, the focused
      one, and in item 4 the splits).
+
+   ✅ **Done (December 2026)**, in a parallel worktree, merged first.
+   `tabs.rs`: `Tabs { list, focused, hovered }`, `Tab { id, note, back,
+   forward, preview, show_graph, editor, elsewhere }`; the strip after both
+   apps (← →, the front tab joined to the page, × on the front or hovered
+   tab, dividers, italic preview tabs, titles cut with … so many tabs fit,
+   the path in a tooltip, +). A click opens in the preview tab; Ctrl held
+   (tree, links, switcher) opens a new tab (`App::modifiers`); Ctrl+T,
+   Ctrl+W, Ctrl+Tab / Ctrl+Shift+Tab, middle-click, Alt+← / → and the
+   mouse's back / forward buttons. A tab going behind is parked (`Note::
+   park`: text and undo kept, nothing drawn) and comes back at its scroll;
+   the graph and function editor ride on the tab. The same note in two tabs
+   stays in step. `core::workspace` saves and restores the tabs. 20 tabs:
+   about 108 MB, idle 0. The view mode is still one for the window (per
+   pane in item 4). Checked by mouse after the merge: clicking tabs,
+   middle-click, Ctrl+T / W / Tab, Ctrl+click in the tree.
+
+   Found at the merge: a quick click in the tree (a Ctrl+click from a test
+   tool) could do nothing, because the tree only started listening for the
+   button's release after its press was handled, and the release came
+   first. Now one listener always takes the left button's release
+   (`Message::LeftUp`) and hands it to the tree, the tree's edge and Live
+   Preview.
 4. **Splits made by dragging tabs.** The main area becomes a `pane_grid`;
    each pane holds tabs. Dragging a tab shows where it would land: over
    another pane's middle it joins that pane's tabs, near an edge it splits
