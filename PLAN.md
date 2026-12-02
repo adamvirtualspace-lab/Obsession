@@ -1388,14 +1388,16 @@ The rest of the earlier milestones' "Known limits, for later", in this order:
   view's offset, and the dev hook's `sidebar` / `sbdrag,x`). Checked by mouse
   in a scratch instance: drag, hide, show, the tooltip, and the place kept.
 
-### Milestone 12: A workspace like Obsidian's
+### Milestone 12: Better UX
 
 Obsession matches Obsidian and ZenNotes on what a note can do; the window
 around the notes is still one note at a time, text buttons and a plain file
 tree. This milestone brings the workspace up to theirs: icons, a polished
 sidebar, a vault switcher, tabs, split views made by dragging tabs, and tabs
 detached into their own windows, every divider resizable. (The user's ideas,
-December 2026, from screenshots of both apps.)
+December 2026, from screenshots of both apps.) Obsidian and ZenNotes have
+more features than these; these seven are what's needed most, so the rest
+stay out of this milestone.
 
 What iced 0.14 gives us (read from its source):
 
