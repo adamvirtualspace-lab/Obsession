@@ -1,7 +1,8 @@
 //! The "new note" box (Ctrl+N): starts with the open note's folder filled
 //! in, so typing a name and pressing Enter creates the note next to it.
 //! The same box renames a note (F2, or right-click in the file tree) or a
-//! folder (right-click).
+//! folder (right-click), and makes a folder (the file tree's new-folder
+//! button or its right-click menu).
 
 use iced::widget::{Id, column, container, opaque, text, text_input};
 use iced::{Element, Fill, Length};
@@ -26,6 +27,8 @@ pub enum Purpose {
     Rename(Box<str>),
     /// Rename the folder at this path.
     RenameFolder(Box<str>),
+    /// Make a folder (from the file tree).
+    NewFolder,
 }
 
 #[derive(Debug)]
@@ -50,6 +53,11 @@ impl NewNote {
         }
     }
 
+    /// A new folder; `parent` is where it starts (`""` for the root).
+    pub fn new_folder(parent: &str) -> Self {
+        Self { purpose: Purpose::NewFolder, ..Self::new(parent) }
+    }
+
     /// Starts with the note's current path (without `.md`) to edit.
     pub fn rename(rel: &str) -> Self {
         Self {
@@ -70,7 +78,7 @@ impl NewNote {
 
     pub fn view(&self) -> Element<'_, Message> {
         let placeholder = match self.purpose {
-            Purpose::RenameFolder(_) => "Folder name, or parent/name",
+            Purpose::RenameFolder(_) | Purpose::NewFolder => "Folder name, or parent/name",
             _ => "Note name, or folder/name",
         };
         let input = text_input(placeholder, &self.input)
@@ -89,12 +97,14 @@ impl NewNote {
                     "Enter to rename (links into it are updated) · Esc to cancel · / moves it"
                 }
                 Purpose::New => "Enter to create · Esc to cancel · / makes folders",
+                Purpose::NewFolder => "Enter to create · Esc to cancel · / makes folders inside folders",
             })
             .size(theme::SMALL)
             .color(theme::MUTED),
         };
         let title = match &self.purpose {
             Purpose::New => "New note".to_owned(),
+            Purpose::NewFolder => "New folder".to_owned(),
             Purpose::Rename(rel) => format!("Rename {rel}"),
             Purpose::RenameFolder(rel) => format!("Rename the folder {rel}"),
         };

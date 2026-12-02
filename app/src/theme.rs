@@ -274,3 +274,18 @@ pub const SELECTION: Color = Color {
     a: 0.35,
     ..ACCENT
 };
+
+/// The vault switcher's initials, one colour per vault (by its folder).
+pub const VAULT_COLORS: [Color; obsession_core::vaults::COLORS] = [
+    color!(0x3b82f6),
+    color!(0x8b5cf6),
+    color!(0x10b981),
+    color!(0xf59e0b),
+    color!(0xef4444),
+    color!(0x06b6d4),
+    color!(0xec4899),
+    color!(0xf97316),
+];
+
+/// Note counts on folders in the file tree.
+pub const COUNT: Color = color!(0x5f7aa3);

@@ -17,7 +17,8 @@ Or open a vault folder directly:
 cargo run --release -- "C:\path\to\vault"
 ```
 
-The app remembers the last vault in `%APPDATA%\Obsession\last_vault.txt`.
+The app remembers the last vault in `%APPDATA%\Obsession\last_vault.txt`, and
+every vault it opened in `vaults.txt` beside it (for the vault menu).
 
 | Shortcut | Does |
 |---|---|
@@ -97,9 +98,24 @@ function), and one Ctrl+Z puts it all back. A name that's already taken is
 refused. Every edit in the function editor undoes with Ctrl+Z, saved functions
 in `_funct.md` included, in turn with the graph's own edits.
 
-**File tree:** drag its right edge to make it wider or narrower, and the panel
-button at the toolbar's left end hides or shows it. Both are remembered on this
-computer.
+**Sidebar:** a slim icon rail on the window's left edge opens the file tree,
+search, backlinks, the graph, the crew, runs and (at the bottom) settings. At
+the sidebar's top, the vault's name with its coloured initial opens the
+**vault menu**: the other vaults to switch to, *Rename vault…* (only the name
+shown; the folder keeps its own), *Close current vault* (the start page then
+lists recent vaults), *Add local vault…* and *Manage vaults…* (rename or take
+vaults off the list). Under it: **Search** (Ctrl+P), new note, new folder, sort
+(by name or newest first), keep the open note in view, and collapse all.
+
+**File tree:** folders show how many notes they hold; the open note is
+outlined. Drag a note or folder onto a folder to move it (onto the vault's name:
+to the root); links to it are updated as for a rename. Right-click a note or
+folder: rename, new note or folder here, bookmark, reveal in Explorer, delete
+(asked first; it goes to the Recycle Bin). Under the tree, **Bookmarks**
+(kept in `.obsessed/bookmarks.txt`) and **Tags** (every `#tag` with its count;
+a click searches for it) fold open and shut. Drag the sidebar's right edge to
+make it wider or narrower; the panel button hides or shows it. Its width, sort
+and open sections are remembered on this computer.
 
 **Search:** Ctrl+Shift+F (or **Search** in the toolbar) finds every line that
 has all the words you type, in every note, ignoring case (accented and

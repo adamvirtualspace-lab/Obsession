@@ -9,6 +9,7 @@ mod func_editor;
 mod graph;
 mod source_scroll;
 mod highlight;
+mod icons;
 mod live;
 mod live_text;
 mod new_note;
@@ -17,12 +18,15 @@ mod pictures;
 mod right_click;
 mod runs;
 mod settings;
+mod side_panel;
 mod sidebar;
 mod smooth;
 mod status_menu;
 mod switcher;
 mod theme;
 mod timer;
+mod trash;
+mod vault_switcher;
 mod watch;
 
 use std::collections::HashMap;
@@ -112,6 +116,7 @@ enum Message {
     NewNote(new_note::Message),
     StartNewNote,
     Sidebar(sidebar::Message),
+    VaultSwitcher(vault_switcher::Message),
     /// The toolbar's panel button: hide or show the file tree.
     ToggleSidebar,
     /// The pointer went onto (`true`) or off the file tree's edge.
@@ -459,6 +464,8 @@ struct App {
     settings: Option<SettingsForm>,
     /// Vault search, while open.
     find: Option<find::Find>,
+    /// The vault switcher, while open.
+    vault_switcher: Option<vault_switcher::VaultSwitcher>,
     /// Decoded pictures for the note on screen (and recent ones).
     pictures: Pictures,
 }
@@ -644,6 +651,7 @@ impl App {
             unlinking: None,
             settings: None,
             find: None,
+            vault_switcher: None,
             pictures: Pictures::new(),
         };
         let scale = window::latest().and_then(window::scale_factor).map(Message::ScaleFactor);
@@ -765,7 +773,7 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        let task = Task::batch([task, self.want_pictures()]);
+        let task = Task::batch([task, self.want_pictures(), self.follow_open_note()]);
         // Split mode: scroll the read-only view to stay level with the editor.
         match self.note_mut().and_then(Note::take_mirror_scroll) {
             Some(y) => Task::batch([
@@ -877,6 +885,7 @@ impl App {
                 self.menu = None;
                 self.switcher = None;
                 self.new_note = None;
+                self.vault_switcher = None;
                 #[cfg(debug_assertions)]
                 return Task::batch([index, dev::after_scan(self)]);
                 #[cfg(not(debug_assertions))]
@@ -1030,33 +1039,8 @@ impl App {
                 self.status = Some(format!("Couldn't open the folder: {error}"));
                 Task::none()
             }
-            Message::Sidebar(message) => {
-                let Some(ws) = &mut self.workspace else {
-                    return Task::none();
-                };
-                match message {
-                    sidebar::Message::Toggle(index) => {
-                        ws.tree.toggle(&ws.vault, index);
-                        Task::none()
-                    }
-                    sidebar::Message::Scrolled(viewport) => {
-                        ws.tree.scrolled(viewport);
-                        Task::none()
-                    }
-                    sidebar::Message::Open(index) => self.open_index(index),
-                    sidebar::Message::Rename(index) => match ws.vault.entries.get(index as usize) {
-                        Some(entry) if entry.kind == Kind::Note => {
-                            let rel = entry.rel.clone();
-                            self.start_rename(&rel)
-                        }
-                        Some(entry) => {
-                            let form = NewNote::rename_folder(&entry.rel);
-                            self.start_form(form)
-                        }
-                        None => Task::none(),
-                    },
-                }
-            }
+            Message::Sidebar(message) => self.sidebar_message(message),
+            Message::VaultSwitcher(message) => self.vault_switcher_message(message),
             Message::Edit(action) => {
                 let Some(ws) = &mut self.workspace else {
                     return Task::none();
@@ -1289,6 +1273,7 @@ impl App {
                         let root = ws.vault.root.clone();
                         ws.links.stamp(&root, result.rel());
                         ws.links_dirty = true;
+                        ws.tree.touch(&ws.vault, result.rel());
                     }
                 }
                 if let Some(error) = result.error() {
@@ -1476,6 +1461,25 @@ impl App {
                 }
                 _ => Task::none(),
             };
+        }
+        // The file tree's menu or delete question, and the vault switcher.
+        if let Some(switcher) = &mut self.vault_switcher {
+            if matches!(shortcut, Shortcut::Escape) {
+                if switcher.renaming() {
+                    let _ = switcher.update(vault_switcher::Message::Rename(false));
+                } else {
+                    self.vault_switcher = None;
+                }
+            }
+            return Task::none();
+        }
+        if let Some(ws) = &mut self.workspace
+            && ws.tree.has_popup()
+        {
+            if matches!(shortcut, Shortcut::Escape) {
+                ws.tree.close_popup();
+            }
+            return Task::none();
         }
         if self.new_note.is_some() {
             if matches!(shortcut, Shortcut::Escape | Shortcut::NewNote) {
@@ -1674,6 +1678,11 @@ impl App {
     }
 
     fn new_note_message(&mut self, message: new_note::Message) -> Task<Message> {
+        if matches!(message, new_note::Message::Submit)
+            && self.new_note.as_ref().is_some_and(|f| f.purpose == new_note::Purpose::NewFolder)
+        {
+            return self.create_folder();
+        }
         if let (new_note::Message::Submit, Some(form)) = (&message, &self.new_note)
             && let new_note::Purpose::Rename(old) | new_note::Purpose::RenameFolder(old) = &form.purpose
         {
@@ -2703,11 +2712,13 @@ impl App {
         task
     }
 
-    /// Re-checks the open note's links and its backlinks.
+    /// Re-checks the open note's links and its backlinks (and the file
+    /// tree's tag counts).
     fn refresh_links(&mut self) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
+        ws.tree.set_tags(&ws.links);
         let Some(note) = &mut ws.note else {
             ws.backlinks.clear();
             return;
@@ -4380,10 +4391,23 @@ impl App {
         } else {
             Subscription::none()
         };
+        // Only while a file tree row is held: its release, anywhere (a
+        // click, or the end of a drag).
+        let holding = if self.workspace.as_ref().is_some_and(|ws| ws.tree.holding()) {
+            event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                    Some(Message::Sidebar(sidebar::Message::Released))
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             watch,
             pointer,
             resizing,
+            holding,
             event::listen_with(shortcut_from_event).map(Message::Shortcut),
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(|event, _, _| match event {
@@ -4541,7 +4565,7 @@ impl App {
                 // back to the top.)
                 let sidebar = container(sidebar).clip(true);
                 let edge = container(edge).clip(true);
-                let mut middle = row![sidebar, edge, page].height(Fill);
+                let mut middle = row![self.view_rail(ws), sidebar, edge, page].height(Fill);
                 if ws.runs.show {
                     middle = middle.push(rule::vertical(1)).push(ws.runs.view().map(Message::Runs));
                 } else if self.show_backlinks && ws.note.is_some() && !(self.editor.is_some() && self.show_graph) {
@@ -4555,6 +4579,14 @@ impl App {
             }
         };
 
+        if let Some(ws) = &self.workspace
+            && let Some(over) = ws.tree.overlay(&ws.vault, self.window)
+        {
+            return stack![main, over.map(Message::Sidebar)].into();
+        }
+        if let Some(switcher) = &self.vault_switcher {
+            return stack![main, switcher.view().map(Message::VaultSwitcher)].into();
+        }
         if let (Some(menu), Some(note)) = (
             &self.menu,
             self.workspace.as_ref().and_then(|ws| ws.note.as_ref()),
@@ -4805,6 +4837,7 @@ impl App {
                 .on_press(Message::PickFolder)
                 .padding([8, 18])
                 .style(theme::tool(true)),
+            self.view_recent_vaults(),
             text(self.status.as_deref().unwrap_or(if self.scanning {
                 "Reading the folder…"
             } else {
