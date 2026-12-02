@@ -9,6 +9,7 @@ mod func_editor;
 mod graph;
 mod source_scroll;
 mod highlight;
+mod icons;
 mod live;
 mod live_text;
 mod new_note;
@@ -65,6 +66,7 @@ pub fn main() -> iced::Result {
         .theme(|_: &App| theme::theme())
         .subscription(App::subscription)
         .default_font(theme::UI_FONT)
+        .font(icons::FONT_BYTES)
         .antialiasing(dev_msaa())
         .window_size(window_size())
         .exit_on_close_request(false)
@@ -354,38 +356,6 @@ fn mention_states(text: &str, crew: &[Member]) -> Vec<(String, links::LinkState)
         }
     }
     out
-}
-
-/// The toolbar's panel button: a little window with its left pane filled
-/// while the file tree shows. Drawn from boxes, so it doesn't need an icon
-/// font.
-fn sidebar_button<'a>(shown: bool) -> Element<'a, Message> {
-    let color = if shown { theme::TEXT } else { theme::MUTED };
-    let pane = container(Space::new().width(5).height(Fill)).style(move |_: &iced::Theme| container::Style {
-        background: shown.then_some(iced::Background::Color(color)),
-        border: iced::Border { color, width: 0.0, radius: 1.0.into() },
-        ..container::Style::default()
-    });
-    let icon = container(row![pane, rule::vertical(1)].height(Fill))
-        .padding(2)
-        .width(iced::Length::Fixed(17.0))
-        .height(iced::Length::Fixed(14.0))
-        .style(move |_: &iced::Theme| container::Style {
-            border: iced::Border { color, width: 1.5, radius: 3.0.into() },
-            ..container::Style::default()
-        });
-    iced::widget::tooltip(
-        button(container(icon).center_y(iced::Length::Fixed(17.0)))
-            .on_press(Message::ToggleSidebar)
-            .padding(theme::tool_pad())
-            .style(theme::tool(false)),
-        container(text(if shown { "Hide the file tree" } else { "Show the file tree" }).size(theme::SMALL).color(theme::TEXT))
-            .padding([4, 8])
-            .style(theme::popup),
-        iced::widget::tooltip::Position::Bottom,
-    )
-    .gap(4)
-    .into()
 }
 
 /// The vault-root settings note.
@@ -4642,29 +4612,38 @@ impl App {
     /// (the top toolbar is the same for notes and graphs). In the function
     /// editor only the run button shows.
     fn view_graph_bar<'a>(&'a self, ws: &'a Workspace, note: &'a Note) -> Element<'a, Message> {
-        let nowrap = iced::widget::text::Wrapping::None;
-        let tool = |label: &'static str, message: Message, active: bool| {
-            button(text(label).size(theme::SMALL).wrapping(nowrap))
-                .on_press(message)
-                .padding(theme::tool_pad())
-                .style(theme::tool(active))
-        };
-        let mut bar = row![].spacing(theme::tool_gap()).align_y(iced::Center);
+        use icons::{Icon, tool_icon, tool_icon_with};
+        let mut bar = row![].spacing(2).align_y(iced::Center);
         if self.editor.is_none() {
             bar = bar
-                .push(tool("+ Node", Message::AddNode, false))
-                .push(tool("+ Function", Message::AddFunctionNode, false))
-                .push((!ws.crew.is_empty()).then(|| tool("Crew", Message::ToggleHand, self.show_hand)))
-                .push(tool("Link wires", Message::ToggleLinkWires, self.show_link_wires));
+                .push(tool_icon(Icon::FilePlus, "Add a node: a note on the graph", Message::AddNode))
+                .push(tool_icon(Icon::Function, "Add a function node", Message::AddFunctionNode))
+                .push((!ws.crew.is_empty()).then(|| {
+                    let tip = if self.show_hand { "Hide the crew" } else { "Show the crew" };
+                    tool_icon_with(Icon::Users, tip, Some(Message::ToggleHand), self.show_hand)
+                }))
+                .push({
+                    let tip = if self.show_link_wires { "Hide the link wires" } else { "Show the link wires" };
+                    tool_icon_with(Icon::Wire, tip, Some(Message::ToggleLinkWires), self.show_link_wires)
+                });
         }
         let stale = ws.runs.stale_in(&note.rel);
         if stale > 0 {
-            bar = bar.push(
-                button(text(format!("⚠ Run {stale} out of date")).size(theme::SMALL).color(theme::WARNING).wrapping(nowrap))
-                    .on_press(Message::RunGraph)
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(false)),
-            );
+            let functions = if stale == 1 { "function" } else { "functions" };
+            bar = bar.push(icons::with_tooltip(
+                button(
+                    row![
+                        icons::icon(Icon::Play, icons::TOOL_SIZE, theme::WARNING),
+                        text(stale.to_string()).size(theme::SMALL).color(theme::WARNING),
+                    ]
+                    .spacing(4)
+                    .align_y(iced::Center),
+                )
+                .on_press(Message::RunGraph)
+                .padding(theme::icon_pad())
+                .style(theme::icon_button(false)),
+                &format!("Run {stale} out-of-date {functions}"),
+            ));
         }
         let empty = self.editor.is_some() && stale == 0;
         // Opaque: a click between the buttons doesn't reach the cards under
@@ -4673,67 +4652,91 @@ impl App {
             Space::new().into()
         } else {
             // A narrow graph wraps the buttons onto a second line.
-            iced::widget::opaque(container(bar.wrap().vertical_spacing(theme::tool_gap())).padding(4).style(theme::popup))
+            iced::widget::opaque(container(bar.wrap().vertical_spacing(2)).padding(3).style(theme::popup))
         };
         container(bar).padding(8).into()
     }
 
     fn view_toolbar<'a>(&'a self, ws: &'a Workspace) -> Element<'a, Message> {
-        let mode_button = |label: &'static str, mode: Mode| {
-            button(text(label).size(theme::SMALL))
-                .on_press(Message::SetMode(mode))
-                .padding(theme::tool_pad())
-                .style(theme::tool(self.mode == mode))
+        use icons::{Icon, Segment, tool_icon, tool_icon_with};
+        let mode = |label: &'static str, tip: &'static str, mode: Mode| Segment {
+            label,
+            icon: None,
+            tip,
+            message: Message::SetMode(mode),
+            selected: self.mode == mode,
         };
-        let path = ws
-            .note
-            .as_ref()
-            .map_or(String::new(), |n| n.rel.trim_end_matches(".md").to_owned());
+        // The open note as a breadcrumb (as ZenNotes): folders muted, the
+        // note's name bright.
+        let mut path = row![].spacing(6).align_y(iced::Center);
+        if let Some(note) = &ws.note {
+            let rel = note.rel.trim_end_matches(".md");
+            let mut parts = rel.split('/').peekable();
+            while let Some(part) = parts.next() {
+                let last = parts.peek().is_none();
+                let word = text(part.to_owned()).size(theme::SMALL).wrapping(iced::widget::text::Wrapping::None);
+                path = path.push(if last { word.color(theme::HEADING) } else { word.color(theme::MUTED) });
+                if !last {
+                    path = path.push(icons::icon(Icon::ChevronRight, 12.0, theme::FAINT));
+                }
+            }
+        }
+        let sidebar_tip = if self.show_sidebar { "Hide the file tree" } else { "Show the file tree" };
+        let runs_tip = if ws.runs.running { "Runs (running now)" } else { "Runs" };
 
         container(
             row![
-                sidebar_button(self.show_sidebar),
-                button(text("Open folder").size(theme::SMALL))
-                    .on_press(Message::PickFolder)
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(false)),
-                button(text("Settings").size(theme::SMALL))
-                    .on_press(Message::Settings(SettingsMessage::Open))
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(self.settings.is_some())),
-                button(text("Search").size(theme::SMALL))
-                    .on_press(Message::Shortcut(Shortcut::FindInVault))
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(self.find.is_some())),
-                button(text("+ New note").size(theme::SMALL))
-                    .on_press(Message::StartNewNote)
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(false)),
+                row![
+                    tool_icon(Icon::PanelLeft, sidebar_tip, Message::ToggleSidebar),
+                    tool_icon(Icon::FolderOpen, "Open folder (Ctrl+O)", Message::PickFolder),
+                    tool_icon_with(
+                        Icon::Search,
+                        "Search (Ctrl+Shift+F)",
+                        Some(Message::Shortcut(Shortcut::FindInVault)),
+                        self.find.is_some(),
+                    ),
+                    tool_icon(Icon::FilePlus, "New note (Ctrl+N)", Message::StartNewNote),
+                    tool_icon_with(
+                        Icon::Settings,
+                        "Settings",
+                        Some(Message::Settings(SettingsMessage::Open)),
+                        self.settings.is_some(),
+                    ),
+                ]
+                .spacing(2)
+                .align_y(iced::Center),
                 // The path takes what's left and is cut off, never the buttons.
-                container(text(path).size(theme::SMALL).color(theme::MUTED).wrapping(iced::widget::text::Wrapping::None))
+                container(path)
+                    .padding([0, 6])
                     .width(Fill)
                     .clip(true),
+                // As ZenNotes: the view words, then the icon tools beside them.
+                icons::segments(vec![
+                    mode("Live", "Live (Ctrl+E cycles the views)", Mode::Live),
+                    mode("Source", "Source (Ctrl+E cycles the views)", Mode::Source),
+                    mode("Split", "Split (Ctrl+E cycles the views)", Mode::Split),
+                    mode("Reading", "Reading (Ctrl+E cycles the views)", Mode::Reading),
+                ]),
                 row![]
                     .push(self.graph.is_some().then(|| {
-                        button(text("Graph").size(theme::SMALL))
-                            .on_press(Message::ToggleGraph)
-                            .padding(theme::tool_pad())
-                            .style(theme::tool(self.show_graph))
+                        let tip = if self.show_graph { "Graph (click again for the text)" } else { "Graph" };
+                        tool_icon_with(Icon::Graph, tip, Some(Message::ToggleGraph), self.show_graph)
                     }))
-                    .spacing(theme::tool_gap()),
-                button(text(if ws.runs.running { "Runs ●" } else { "Runs" }).size(theme::SMALL))
-                    .on_press(Message::ToggleRuns)
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(ws.runs.show)),
-                button(text("Backlinks").size(theme::SMALL))
-                    .on_press(Message::ToggleBacklinks)
-                    .padding(theme::tool_pad())
-                    .style(theme::tool(self.show_backlinks && !ws.runs.show)),
-                Space::new().width(8),
-                mode_button("Live", Mode::Live),
-                mode_button("Source", Mode::Source),
-                mode_button("Split", Mode::Split),
-                mode_button("Reading", Mode::Reading),
+                    .push(icons::tool_icon_dot(
+                        Icon::History,
+                        runs_tip,
+                        Message::ToggleRuns,
+                        ws.runs.show,
+                        ws.runs.running.then_some(theme::ACCENT),
+                    ))
+                    .push(tool_icon_with(
+                        Icon::Link,
+                        "Backlinks",
+                        Some(Message::ToggleBacklinks),
+                        self.show_backlinks && !ws.runs.show,
+                    ))
+                    .spacing(2)
+                    .align_y(iced::Center),
             ]
             .spacing(theme::tool_gap())
             .align_y(iced::Center),

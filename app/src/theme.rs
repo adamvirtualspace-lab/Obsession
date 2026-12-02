@@ -180,6 +180,84 @@ pub fn tool(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+/// Around an icon button's glyph (`icons::tool_icon`).
+pub fn icon_pad() -> iced::Padding {
+    if compact() { 4.into() } else { 5.into() }
+}
+
+/// Around a word in a segmented control (`icons::segments`).
+pub fn segment_pad() -> iced::Padding {
+    if compact() { [2, 8].into() } else { [3, 10].into() }
+}
+
+/// A pressed button's fill: a step lighter than hover.
+const PRESSED: Color = color!(0x22304a);
+
+/// A segmented control's frame, and its chosen part (neutral greys, as
+/// ZenNotes' Edit / Split / Preview).
+const SEGMENTS_BG: Color = color!(0x151b24);
+const SEGMENT_ON: Color = color!(0x263040);
+
+/// An icon button, after Obsidian and ZenNotes: a thin muted glyph with no
+/// box, lit on hover, darker when pressed. `active` (a panel or popup that
+/// shows) turns the glyph the accent colour on a soft fill.
+pub fn icon_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (active, status) {
+            (true, button::Status::Pressed) => (Some(PRESSED), ACCENT),
+            (true, button::Status::Hovered) => (Some(PRESSED), LINK),
+            (true, _) => (Some(HOVER), ACCENT),
+            (false, button::Status::Pressed) => (Some(PRESSED), HEADING),
+            (false, button::Status::Hovered) => (Some(HOVER), TEXT),
+            (false, button::Status::Disabled) => (None, FAINT),
+            (false, button::Status::Active) => (None, MUTED),
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color,
+            border: Border {
+                radius: 5.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// The pill around a segmented control's choices.
+pub fn segments(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SEGMENTS_BG)),
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// One choice in a segmented control: the chosen one on a lighter fill in
+/// bright text, the others muted.
+pub fn segment(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (selected, status) {
+            (true, _) => (Some(SEGMENT_ON), HEADING),
+            (false, button::Status::Pressed) => (Some(PRESSED), HEADING),
+            (false, button::Status::Hovered) => (None, TEXT),
+            (false, _) => (None, MUTED),
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color,
+            border: Border {
+                radius: 5.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
 pub fn editor(_: &Theme, _: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
         background: Background::Color(BG),

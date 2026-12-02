@@ -29,6 +29,12 @@ The app remembers the last vault in `%APPDATA%\Obsession\last_vault.txt`.
 | Ctrl+Z / Ctrl+Y | Undo / redo (Ctrl+Shift+Z also redoes) |
 | F2 | Rename or move the open note (links to it are updated); right-click a note in the tree does the same, and right-click a folder renames or moves the folder |
 
+**Toolbar** (after ZenNotes and Obsidian): icon buttons, each named in a
+tooltip with its shortcut when it has one. Left: the file tree, open folder,
+search, new note, settings, then the open note's folders and name. Right: the
+views as one control (**Live / Source / Split / Reading**), then graph (in a
+graph note), runs and backlinks. A blue icon is a panel that's showing.
+
 **Views:** **Live** (the default) shows the note formatted and turns the line
 you click into raw markdown, like Obsidian's Live Preview. Arrow keys move
 between lines, Enter continues lists, Backspace at the start of a line joins
@@ -71,9 +77,10 @@ a wire; select a card or wire and press Delete to remove it from the graph
 (the note itself stays). Deleting a link wire asks first, then turns the
 links back into plain words in the note (`[[b|the shot]]` becomes `the shot`).
 Ctrl+Z in the graph also undoes that, and a crew card dropped on a task. The graph's own buttons sit in a small bar in its
-top-left corner: **+ Node** adds a note, **+ Function** a function node,
-**Crew** shows or hides the crew, and `[[links]]` between cards show
-as fainter wires (**Link wires** hides them). A wire to a task or a heading
+top-left corner, as icons (hover one for its name): **Add a node** (file with
+a plus) adds a note, **Add a function node** (ƒ in a box) a function node,
+**Crew** (people) shows or hides the crew, and `[[links]]` between cards show
+as fainter wires (**Link wires**, the curved wire, hides them). A wire to a task or a heading
 (`[[a#^t2]]`, `[[a#Notes]]`) ends at that task's row on the card, or at the
 first task under the heading. Everything is written back into
 `_nodes.md` as Syntax.md section 7 describes, and Ctrl+Z undoes it.
@@ -98,10 +105,10 @@ refused. Every edit in the function editor undoes with Ctrl+Z, saved functions
 in `_funct.md` included, in turn with the graph's own edits.
 
 **File tree:** drag its right edge to make it wider or narrower, and the panel
-button at the toolbar's left end hides or shows it. Both are remembered on this
+button (a window with its left pane) at the toolbar's left end hides or shows it. Both are remembered on this
 computer.
 
-**Search:** Ctrl+Shift+F (or **Search** in the toolbar) finds every line that
+**Search:** Ctrl+Shift+F (or **Search**, the magnifier, in the toolbar) finds every line that
 has all the words you type, in every note, ignoring case (accented and
 non-Latin letters too: `équipe` finds `ÉQUIPE`). Matches are
 highlighted; Up and Down move through them, Enter or a click opens the note at
@@ -109,7 +116,7 @@ that line, and Esc closes the search. The first search
 reads every note once (about a second for 10,000 notes); after that it's
 instant and kept up to date as notes change.
 
-**Settings** (toolbar): the crew folder, shared through `_settings.md`, and
+**Settings** (the cog in the toolbar): the crew folder, shared through `_settings.md`, and
 **compact layout** for this computer only (a tighter toolbar, file tree and
 panels).
 
@@ -137,8 +144,9 @@ here or in Obsidian, VS Code or a `git pull`. If its changes change a note
 another function reads, that one runs too (each line changes at most once per
 run). Runs happen at most once a second, and every changed note is saved once.
 Opening a vault never changes anything: functions that would change something
-show **⚠ out of date** on their wire, and **Run N out of date** in the graph's bar
-runs them. **Runs** opens the log: every run with the lines it changed, notes
+show **⚠ out of date** on their wire, and the amber ▶ with a count in the graph's bar
+(**Run N out-of-date functions**) runs them. **Runs** (the clock with an arrow; a blue dot
+while functions run) opens the log: every run with the lines it changed, notes
 changed in other apps, and **Undo** for the newest run (it puts back only lines
 that still hold what the run wrote). The log lives in `.obsessed/log/` at the
 vault root, which has its own `.gitignore`.
@@ -149,7 +157,8 @@ it is, `[[anim/sh040]]` narrows it by folder, `./` and `../` are relative, and
 when the note doesn't exist yet (clicking creates it, at the vault root or the
 path the link names), and amber when it's ambiguous (several notes share the
 name; the click opens the one Obsidian would and says so) or its `#heading` or
-`^block` isn't there. The **Backlinks** panel on the right lists every line
+`^block` isn't there. The **Backlinks** panel on the right (the chain link at the
+toolbar's right) lists every line
 that links to the open note, drawn formatted; click one to go there. Under
 them, **Find unlinked mentions** lists lines that name the note without
 linking to it. Renaming a note or a folder rewrites every `[[link]]` and
