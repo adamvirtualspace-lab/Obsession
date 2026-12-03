@@ -218,8 +218,9 @@ impl App {
 
     /// Closes the open vault (saved first): back to the start page, which
     /// lists the vaults to open.
-    fn close_vault(&mut self) {
+    fn close_vault(&mut self) -> Task<Message> {
         self.save_blocking();
+        let windows = self.close_other_windows();
         self.workspace = None;
         self.graph = None;
         self.editor = None;
@@ -234,6 +235,7 @@ impl App {
         self.unlinking = None;
         self.pictures.clear();
         self.status = None;
+        windows
     }
 
     /// The start page's list of vaults opened before (most recent first).
@@ -287,8 +289,7 @@ impl App {
             }
             Outcome::CloseVault => {
                 self.vault_switcher = None;
-                self.close_vault();
-                Task::none()
+                self.close_vault()
             }
             Outcome::PickFolder => {
                 self.vault_switcher = None;

@@ -1580,6 +1580,42 @@ don't depend on it and go first, as the quickest visible wins.
      crash iced when a tool resizes it in one step (see Risks); dragging by
      hand is fine. Window positions are saved with the workspace.
 
+   ✅ **Done (December 2026)**. The app is an `iced::daemon` now: it opens
+   the main window itself and ends when that one closes. `Panes` holds a
+   `Window { id, grid, last }` per window (the main one first) and the
+   focused pane as a `PaneKey { window, pane }`; every tab is still in the
+   one `Tabs` list, tagged with its key, so nothing that walks the tabs had
+   to change. A window of its own shows a header (the note's path, its
+   pane's Live / Source / Split / Reading) over its panes: no tree, toolbar
+   or status bar, like Obsidian's popped-out window. A tab dragged out of
+   its window and let go outside every window opens in a new one there
+   (720 × 560); let go over another window, it lands there: on one of its
+   own, in the pane and part under the pointer (worked out from where the
+   windows are, since Windows keeps the pointer with the window it was
+   pressed in); on the main window, in its pane focused last. A tab's
+   right-click menu: Open in new window, Split right, Split down, Close. A
+   window that gains the system's focus gives it to its pane focused last;
+   popups (switcher, search, menus) open in the window with the focused
+   pane. A window of its own closes when its last tab leaves, and its ×
+   closes its tabs (the focused note saved first); the main window's ×
+   saves everything and ends the app. Closing or switching the vault closes
+   the other windows. `workspace.txt` writes each other window as `window x
+   y width height` and its tree after the main one; they reopen where they
+   were. Checked: core tests for the format (windows round-trip, empty or
+   broken windows mended); screenshots of a detached window, a split inside
+   it, moving its tabs back until it closes, closing it with its tabs, and
+   reopening it from the file (dev hooks `detach`, `closewin`, `drop` across
+   windows); idle CPU 0 with two windows (99 MB). By mouse: splitting by
+   drag, a click in another pane (focuses it and places the caret), the tab
+   menu, Open in new window, and dragging a tab from a window of its own
+   back into the main one (the label follows into the other window; the
+   emptied window closes).
+
+   Not done: "Open in new window" in the vault menu (item 2 meant a second
+   vault, which needs a second workspace). The test tool sends pointer moves
+   only to the process's first window, so clicks in a second window couldn't
+   be checked by tool beyond that; by hand they arrive as usual.
+
 How each is checked: screenshots with the dev hooks (new ones to open,
 split and detach tabs by message), the mouse in a scratch instance for
 dragging, tests in core for anything that lands in text (workspace file,

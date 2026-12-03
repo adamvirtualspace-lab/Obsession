@@ -68,15 +68,15 @@ use tabs::{Tab, TabId, Tabs};
 
 pub fn main() -> iced::Result {
     graphics_defaults();
-    iced::application(App::boot, App::update, App::view)
+    // A daemon: the app opens its own windows (the main one at boot, more
+    // when a tab is dragged out) and ends when the main one closes.
+    iced::daemon(App::boot, App::update, App::view)
         .title(App::title)
-        .theme(|_: &App| theme::theme())
+        .theme(|_: &App, _| theme::theme())
         .subscription(App::subscription)
         .default_font(theme::UI_FONT)
         .font(icons::FONT_BYTES)
         .antialiasing(dev_msaa())
-        .window_size(window_size())
-        .exit_on_close_request(false)
         .run()
 }
 
@@ -148,6 +148,10 @@ enum Message {
     StatusMenu(status_menu::Message),
     Resized(Size),
     CloseRequested(window::Id),
+    /// A window was moved, resized, opened or focused.
+    Window(window::Id, window::Event),
+    /// Where a window just opened is (its outer top-left corner).
+    Placed(window::Id, Option<Point>),
     /// The watcher saw files change.
     Fs(Vec<runs::FsEvent>),
     /// Read the next slice of notes changed in other apps.
@@ -460,6 +464,13 @@ struct App {
     resizing_sidebar: bool,
     /// A tab held by its title (a click, or a drag to another place).
     tab_drag: Option<panes::TabDrag>,
+    /// A tab's right-click menu.
+    tab_menu: Option<panes::TabMenu>,
+    /// The main window (closing it ends the app).
+    main_window: window::Id,
+    /// Each window's outer top-left corner and inner size, as last
+    /// reported (logical pixels).
+    geometry: HashMap<window::Id, (Option<Point>, Size)>,
     show_link_wires: bool,
     /// The quick switcher is picking a note for the graph, not opening one.
     adding_node: bool,
@@ -640,6 +651,9 @@ impl App {
     }
 
     fn boot() -> (Self, Task<Message>) {
+        let (main_window, open) =
+            window::open(panes::window_settings(Size::new(window_size().0, window_size().1), None));
+        let open = panes::placed(open, false);
         let prefs = settings::prefs();
         theme::set_compact(prefs.compact);
         let app = Self {
@@ -648,6 +662,9 @@ impl App {
             sidebar_edge: false,
             resizing_sidebar: false,
             tab_drag: None,
+            tab_menu: None,
+            main_window,
+            geometry: HashMap::from([(main_window, (None, Size::new(window_size().0, window_size().1)))]),
             workspace: None,
             mode: Mode::default(),
             switcher: None,
@@ -677,7 +694,7 @@ impl App {
             pictures: Pictures::new(),
             modifiers: keyboard::Modifiers::default(),
         };
-        let scale = window::latest().and_then(window::scale_factor).map(Message::ScaleFactor);
+        let scale = Task::batch([open, window::scale_factor(main_window).map(Message::ScaleFactor)]);
         let start = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
@@ -693,7 +710,16 @@ impl App {
         }
     }
 
-    fn title(&self) -> String {
+    fn title(&self, id: window::Id) -> String {
+        // A window of its own: the note in its pane focused last.
+        if let Some(ws) = &self.workspace
+            && !ws.panes.is_main(id)
+            && let Some(key) = ws.panes.last_in(id)
+        {
+            let front = if key == ws.panes.focus { ws.tabs.focused } else { ws.panes.leaf(key).and_then(|l| l.front) };
+            let title = front.and_then(|t| ws.tabs.get(t)).map_or("New tab", Tab::title);
+            return format!("{title} – {} – Obsession", ws.vault.name());
+        }
         match &self.workspace {
             Some(ws) => match ws.tabs.note() {
                 Some(note) => format!("{} – {} – Obsession", note.title(), ws.vault.name()),
@@ -717,8 +743,8 @@ impl App {
         let from = ws.tabs.note().map(|n| n.rel.to_string());
         // The focused page's, and every other pane's showing a note.
         let mut pages: Vec<&Note> = ws.tabs.note().filter(|_| showing).into_iter().collect();
-        for (pane, leaf) in ws.panes.grid.iter() {
-            let Some(tab) = leaf.front.filter(|_| *pane != ws.panes.focus).and_then(|id| ws.tabs.get(id)) else {
+        for (key, leaf) in ws.panes.leaves() {
+            let Some(tab) = leaf.front.filter(|_| key != ws.panes.focus).and_then(|id| ws.tabs.get(id)) else {
                 continue;
             };
             if leaf.mode != Mode::Source
@@ -806,7 +832,18 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Dev: what each message from a pane did to the focus.
+        #[cfg(debug_assertions)]
+        let logged = std::env::var_os("OBSESSION_DEV_PANES").is_some()
+            && matches!(message, Message::Pane(_) | Message::InTab(..) | Message::Window(..) | Message::LeftUp | Message::Sidebar(_))
+            && !matches!(message, Message::Pane(panes::Message::DragMove(..)));
+        #[cfg(debug_assertions)]
+        let said = if logged { format!("{message:?}").chars().take(160).collect::<String>() } else { String::new() };
         let task = self.handle(message);
+        #[cfg(debug_assertions)]
+        if logged && let Some(ws) = &self.workspace {
+            eprintln!("{said}\n   -> focus {:?} front {:?} drag {:?}", ws.panes.focus, ws.tabs.focused, self.tab_drag.map(|d| (d.moving, d.target)));
+        }
         // A preview tab is kept once its note is edited.
         if let Some(tab) = self.workspace.as_mut().and_then(|ws| ws.tabs.focused_mut())
             && tab.preview
@@ -857,9 +894,10 @@ impl App {
                 self.scanning = false;
                 // Leaving the old vault, if any.
                 self.save_views();
-                if let Some(old) = &self.workspace {
-                    let _ = panes::saved_layout(old, self.mode).save(&old.vault.root);
+                if let (Some(layout), Some(old)) = (self.saved_layout(), &self.workspace) {
+                    let _ = layout.save(&old.vault.root);
                 }
+                let close_old = self.close_other_windows();
                 settings::remember_vault(&vault.root);
                 let store = Store::new(&vault.root);
                 let tree = Tree::new(&vault);
@@ -897,7 +935,7 @@ impl App {
                     store,
                     tree,
                     tabs: Tabs::default(),
-                    panes: Panes::new(self.mode),
+                    panes: Panes::new(self.main_window, self.mode),
                     team: None,
                     links: LinkIndex::default(),
                     indexed: false,
@@ -924,7 +962,7 @@ impl App {
                 self.completion = None;
                 let restore = self.restore_tabs();
                 let functions = self.rebuild_index();
-                let index = Task::batch([index, functions, restore]);
+                let index = Task::batch([index, functions, restore, close_old]);
                 self.menu = None;
                 self.switcher = None;
                 self.new_note = None;
@@ -1406,9 +1444,34 @@ impl App {
                 Task::none()
             }
             Message::Switcher(message) => self.switcher_message(message),
-            Message::CloseRequested(id) => {
+            // The main window's × ends the app (everything saved); another
+            // window's closes it and its tabs.
+            Message::CloseRequested(id) if id == self.main_window => {
                 self.save_blocking();
-                window::close(id)
+                iced::exit()
+            }
+            Message::CloseRequested(id) => self.close_window(id),
+            Message::Window(id, event) => match event {
+                window::Event::Opened { position, size } => {
+                    self.geometry.insert(id, (position, size));
+                    Task::none()
+                }
+                window::Event::Moved(at) => {
+                    self.geometry.entry(id).or_insert((None, Size::new(900.0, 700.0))).0 = Some(at);
+                    Task::none()
+                }
+                window::Event::Resized(size) => {
+                    self.geometry.entry(id).or_insert((None, size)).1 = size;
+                    if id == self.main_window { self.handle(Message::Resized(size)) } else { Task::none() }
+                }
+                window::Event::Focused => self.window_focused(id),
+                _ => Task::none(),
+            },
+            Message::Placed(id, at) => {
+                if let Some(at) = at {
+                    self.geometry.entry(id).or_insert((None, Size::new(900.0, 700.0))).0 = Some(at);
+                }
+                Task::none()
             }
             #[cfg(debug_assertions)]
             Message::Dev(dev::Step::Later(message)) => self.update(*message),
@@ -1442,6 +1505,21 @@ impl App {
                 Task::none()
             }
             #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::Detach(x, y)) => match self.dev_drag(0, "center", Point::ORIGIN) {
+                Some(mut drag) => {
+                    drag.target = Some(panes::Target::NewWindow(Point::new(x, y)));
+                    self.drop_tab(drag)
+                }
+                None => Task::none(),
+            },
+            #[cfg(debug_assertions)]
+            Message::Dev(dev::Step::CloseWindow(index)) => {
+                match self.workspace.as_ref().and_then(|ws| ws.panes.windows.get(index)).map(|w| w.id) {
+                    Some(id) => self.handle(Message::CloseRequested(id)),
+                    None => Task::none(),
+                }
+            }
+            #[cfg(debug_assertions)]
             Message::Dev(dev::Step::FocusPane(index)) => {
                 match self.workspace.as_ref().and_then(|ws| ws.panes.ordered().get(index).copied()) {
                     Some(pane) => self.focus_pane(pane),
@@ -1451,10 +1529,10 @@ impl App {
             #[cfg(debug_assertions)]
             Message::Dev(dev::Step::Resize(ratio)) => {
                 if let Some(ws) = &mut self.workspace
-                    && let iced::widget::pane_grid::Node::Split { id, .. } = ws.panes.grid.layout()
+                    && let iced::widget::pane_grid::Node::Split { id, .. } = ws.panes.windows[0].grid.layout()
                 {
                     let split = *id;
-                    ws.panes.grid.resize(split, ratio);
+                    ws.panes.windows[0].grid.resize(split, ratio);
                 }
                 Task::none()
             }
@@ -1481,9 +1559,9 @@ impl App {
                 // Quitting after a screenshot: keep the tabs, as closing does.
                 if matches!(step, dev::Step::Shot(_))
                     && std::env::var_os("OBSESSION_DEV_EXIT").is_some()
-                    && let Some(ws) = &self.workspace
+                    && let (Some(layout), Some(ws)) = (self.saved_layout(), &self.workspace)
                 {
-                    let _ = panes::saved_layout(ws, self.mode).save(&ws.vault.root);
+                    let _ = layout.save(&ws.vault.root);
                 }
                 let scroll = self.workspace.as_ref().and_then(|ws| ws.tabs.note()).and_then(Note::scroll_id);
                 dev::update(step, scroll)
@@ -1514,7 +1592,7 @@ impl App {
                     .map_or(tabs::Mark::End, |t| tabs::Mark::Before(t.id)),
             ),
         };
-        Some(panes::TabDrag { id, start: None, at, moving: true, target: Some(target) })
+        Some(panes::TabDrag { id, window: ws.panes.focus.window, start: None, at, moving: true, target: Some(target) })
     }
 
     /// A Live message from another pane's page that doesn't take the focus
@@ -3209,6 +3287,8 @@ impl App {
             tabs::Message::New => self.new_tab(),
             tabs::Message::Back => self.go_back(false),
             tabs::Message::Forward => self.go_back(true),
+            // Strips send it as `panes::Message::Tab`, which knows the pane.
+            tabs::Message::Menu(..) => Task::none(),
         }
     }
 
@@ -4186,8 +4266,11 @@ impl App {
 
     /// Used when closing: write on this thread so nothing is lost.
     fn save_blocking(&mut self) {
+        let layout = self.saved_layout();
         let Some(ws) = &mut self.workspace else { return };
-        let _ = panes::saved_layout(ws, self.mode).save(&ws.vault.root);
+        if let Some(layout) = layout {
+            let _ = layout.save(&ws.vault.root);
+        }
         if let Some(note) = ws.tabs.note_mut() {
             if note.unsynced {
                 ws.store.set(&note.rel, note.text());
@@ -4945,16 +5028,37 @@ impl App {
         };
         // Only while a tab is held by its title: the pointer anywhere.
         let tab_held = if self.tab_drag.is_some() {
-            event::listen_with(|event, _, _| match event {
+            event::listen_with(|event, _, window| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                    Some(Message::Pane(panes::Message::DragMove(position)))
+                    Some(Message::Pane(panes::Message::DragMove(window, position)))
                 }
                 _ => None,
             })
         } else {
             Subscription::none()
         };
+        // Dev: the raw pointer, per window.
+        #[cfg(debug_assertions)]
+        let raw = if std::env::var_os("OBSESSION_DEV_PANES").is_some() {
+            event::listen_with(|event, status, window| {
+                if let iced::Event::Mouse(
+                    e @ (iced::mouse::Event::ButtonPressed(_)
+                    | iced::mouse::Event::CursorEntered
+                    | iced::mouse::Event::CursorLeft
+                    | iced::mouse::Event::CursorMoved { .. }),
+                ) = &event
+                {
+                    eprintln!("raw {window:?} {e:?} {status:?}");
+                }
+                None
+            })
+        } else {
+            Subscription::none()
+        };
+        #[cfg(not(debug_assertions))]
+        let raw = Subscription::none();
         Subscription::batch([
+            raw,
             watch,
             pointer,
             resizing,
@@ -4965,7 +5069,17 @@ impl App {
                 iced::Event::Window(window::Event::Rescaled(scale)) => Some(Message::ScaleFactor(scale)),
                 _ => None,
             }),
-            window::resize_events().map(|(_, size)| Message::Resized(size)),
+            // Where each window is and how big, and which has the focus (not
+            // every window event: a redraw must not wake the app).
+            event::listen_with(|event, _, id| match event {
+                iced::Event::Window(
+                    e @ (window::Event::Opened { .. }
+                    | window::Event::Moved(_)
+                    | window::Event::Resized(_)
+                    | window::Event::Focused),
+                ) => Some(Message::Window(id, e)),
+                _ => None,
+            }),
             event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Modifiers(m)),
                 // The mouse's own back and forward buttons.
@@ -4985,8 +5099,11 @@ impl App {
         ])
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
         let main: Element<'_, Message> = match &self.workspace {
+            // A window of its own: its header and panes.
+            Some(ws) if id != self.main_window => self.view_window(ws, id),
+            None if id != self.main_window => Space::new().into(),
             None => self.view_welcome(),
             Some(ws) => {
                 let sidebar = container(
@@ -5028,7 +5145,7 @@ impl App {
                     .into()
                 };
 
-                let page = self.view_panes(ws);
+                let page = self.view_panes(ws, self.main_window);
                 // Hidden, the tree and its edge stay in the layout at no
                 // width (their own widths are 0): the same widgets in the
                 // same places, so the page keeps its scroll and focus. (A
@@ -5050,14 +5167,24 @@ impl App {
             }
         };
 
-        if let Some(ws) = &self.workspace
+        if let Some(label) = self.view_drag_label(id) {
+            return stack![main, label].into();
+        }
+        if let Some(menu) = self.view_tab_menu(id) {
+            return stack![main, menu].into();
+        }
+        if id == self.main_window
+            && let Some(ws) = &self.workspace
             && let Some(over) = ws.tree.overlay(&ws.vault, self.window)
         {
             return stack![main, over.map(Message::Sidebar)].into();
         }
-        if let Some(label) = self.view_drag_label() {
-            return stack![main, label].into();
+        // Popups show in the window with the focused pane.
+        let popups = self.workspace.as_ref().map_or(self.main_window, |ws| ws.panes.focus.window);
+        if id != popups {
+            return main;
         }
+        let window_size = self.geometry.get(&id).map_or(self.window, |g| g.1);
         if let Some(switcher) = &self.vault_switcher {
             return stack![main, switcher.view().map(Message::VaultSwitcher)].into();
         }
@@ -5065,7 +5192,7 @@ impl App {
             &self.menu,
             self.workspace.as_ref().and_then(|ws| ws.tabs.note()),
         ) {
-            return stack![main, menu.view(&note.format, self.window).map(Message::StatusMenu)]
+            return stack![main, menu.view(&note.format, window_size).map(Message::StatusMenu)]
                 .into();
         }
         if let Some(form) = &self.new_note {
@@ -5274,21 +5401,7 @@ impl App {
             message: Message::SetMode(mode),
             selected: self.mode == mode,
         };
-        // The open note as a breadcrumb (as ZenNotes): folders muted, the
-        // note's name bright.
-        let mut path = row![].spacing(6).align_y(iced::Center);
-        if let Some(note) = ws.tabs.note() {
-            let rel = note.rel.trim_end_matches(".md");
-            let mut parts = rel.split('/').peekable();
-            while let Some(part) = parts.next() {
-                let last = parts.peek().is_none();
-                let word = text(part.to_owned()).size(theme::SMALL).wrapping(iced::widget::text::Wrapping::None);
-                path = path.push(if last { word.color(theme::HEADING) } else { word.color(theme::MUTED) });
-                if !last {
-                    path = path.push(icons::icon(Icon::ChevronRight, 12.0, theme::FAINT));
-                }
-            }
-        }
+        let path = view_breadcrumb(ws.tabs.note());
         let sidebar_tip = if self.show_sidebar { "Hide the file tree" } else { "Show the file tree" };
         let runs_tip = if ws.runs.running { "Runs (running now)" } else { "Runs" };
 
@@ -5498,6 +5611,25 @@ fn graphics_defaults() {
             unsafe { std::env::set_var(key, value) };
         }
     }
+}
+
+/// A note's path as a breadcrumb (as ZenNotes): folders muted, the note's
+/// name bright.
+fn view_breadcrumb(note: Option<&Note>) -> Element<'_, Message> {
+    let mut path = row![].spacing(6).align_y(iced::Center);
+    if let Some(note) = note {
+        let rel = note.rel.trim_end_matches(".md");
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            let word = text(part.to_owned()).size(theme::SMALL).wrapping(iced::widget::text::Wrapping::None);
+            path = path.push(if last { word.color(theme::HEADING) } else { word.color(theme::MUTED) });
+            if !last {
+                path = path.push(icons::icon(icons::Icon::ChevronRight, 12.0, theme::FAINT));
+            }
+        }
+    }
+    path.into()
 }
 
 /// Maps key presses to shortcuts. Ctrl combinations count even when a text

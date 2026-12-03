@@ -12,7 +12,7 @@
 //! a tab by its id. Notes keep their own ids (`Note::id`, new for each note
 //! opened) for their timers.
 
-use iced::widget::pane_grid::Pane;
+use crate::panes::PaneKey as Pane;
 use iced::widget::{Space, button, container, mouse_area, row, text};
 use iced::{Background, Border, Color, Element, Fill, Font, Length};
 
@@ -147,6 +147,8 @@ pub enum Message {
     New,
     Back,
     Forward,
+    /// A right-click on a tab, at this point of its window.
+    Menu(TabId, iced::Point),
 }
 
 impl Tabs {
@@ -380,6 +382,8 @@ impl Tabs {
             .on_double_click(Message::Keep(tab.id))
             .on_enter(Message::Hover(tab.id, true))
             .on_exit(Message::Hover(tab.id, false));
+        let id = tab.id;
+        let area = crate::right_click::right_click(area, move |_, at| Message::Menu(id, at));
         // The note's path on hover (the title is often cut).
         let tip = match tab.rel() {
             Some(rel) if tab.preview => format!("{}  · preview: double-click to keep", rel.trim_end_matches(".md")),

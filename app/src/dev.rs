@@ -14,7 +14,9 @@
 //!   `bottom`, or among its tabs before tab `N` (or at `end`); `pane,1`
 //!   gives pane 1 the focus; `resize,0.3` drags the first divider there;
 //!   `held,1,right,640,300` shows the front tab mid-drag over pane 1 at
-//!   that place with the pointer at (640, 300), without dropping it
+//!   that place with the pointer at (640, 300), without dropping it;
+//!   `detach,1500,100` drags the front tab out into a window of its own
+//!   there; `closewin,1` closes window 1 (0 is the main one)
 //! - `OBSESSION_DEV_NOPARK=1`  tabs off screen keep their drawn view (to
 //!   measure what parking saves)
 //! - `OBSESSION_DEV_FIND=query`  open the quick switcher with a query
@@ -37,6 +39,9 @@
 //! - `OBSESSION_DEV_GRAPH=move,0,10,20;connect,0,1`  graph actions on the open `_nodes.md`
 //! - `OBSESSION_DEV_TYPE=text`  type text at the start of the open note
 //! - `OBSESSION_DEV_SHOT=C:\path\shot.bmp`  screenshot after `OBSESSION_DEV_WAIT` ms (default 1500)
+//!   of the main window, or of the newest with `OBSESSION_DEV_SHOT_LATEST=1`
+//! - `OBSESSION_DEV_PANES=1`  log each pane, tab, window and click message
+//!   with the focus after it, and the raw pointer per window
 //! - `OBSESSION_DEV_EXIT=1`  quit after the screenshot
 //! - `OBSESSION_DEV_SIZE=w,h`  start with this window size (read at startup)
 //! - `OBSESSION_DEV_TIMING=1`  print how long the link index and search took (stderr)
@@ -85,6 +90,10 @@ pub enum Step {
     /// Show the front tab mid-drag: over a pane (as `DropTab`), the
     /// pointer at this point.
     Held(usize, String, f32, f32),
+    /// Drag the front tab out to a window of its own, its corner here.
+    Detach(f32, f32),
+    /// Close the window at this place (0 is the main one).
+    CloseWindow(usize),
 }
 
 fn later(ms: u64, message: Message) -> Task<Message> {
@@ -140,6 +149,11 @@ pub fn after_scan(app: &mut App) -> Task<Message> {
                 }
                 "pane" => Message::Dev(Step::FocusPane(arg.parse().unwrap_or(0))),
                 "resize" => Message::Dev(Step::Resize(arg.parse().unwrap_or(0.5))),
+                "detach" => {
+                    let (x, y) = arg.split_once(',').unwrap_or(("100", "100"));
+                    Message::Dev(Step::Detach(x.parse().unwrap_or(100.0), y.parse().unwrap_or(100.0)))
+                }
+                "closewin" => Message::Dev(Step::CloseWindow(arg.parse().unwrap_or(1))),
                 "held" => {
                     let parts: Vec<&str> = arg.split(',').collect();
                     let num = |i: usize| parts.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.0);
@@ -500,9 +514,11 @@ pub fn after_scan(app: &mut App) -> Task<Message> {
         let wait = var("OBSESSION_DEV_WAIT")
             .and_then(|w| w.parse().ok())
             .unwrap_or(1500);
+        // The main window, or the newest (`OBSESSION_DEV_SHOT_LATEST`).
+        let latest = var("OBSESSION_DEV_SHOT_LATEST").is_some();
         tasks.push(
             Task::perform(crate::timer::after(Duration::from_millis(wait)), |()| ())
-                .then(|()| window::latest())
+                .then(move |()| if latest { window::latest() } else { window::oldest() })
                 .and_then(window::screenshot)
                 .map(|shot| Message::Dev(Step::Shot(shot))),
         );
@@ -560,7 +576,9 @@ pub fn update(step: Step, scroll: Option<iced::widget::Id>) -> Task<Message> {
         | Step::DropTab(..)
         | Step::FocusPane(_)
         | Step::Resize(_)
-        | Step::Held(..) => Task::none(),
+        | Step::Held(..)
+        | Step::Detach(..)
+        | Step::CloseWindow(_) => Task::none(),
         Step::ScrollView(y) => match scroll {
             Some(id) => iced::widget::operation::scroll_to(id, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }),
             None => Task::none(),

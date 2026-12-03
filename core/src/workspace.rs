@@ -16,6 +16,10 @@
 //! tab notes/idea.md
 //!   preview
 //! front 0
+//! window 1400 120 900 700
+//! pane reading
+//! tab notes/plan.md
+//! front 0
 //! focus 1
 //! ```
 //!
@@ -26,8 +30,12 @@
 //! (nothing for an empty tab); the indented lines under it are its history,
 //! oldest first (`back`), the notes Forward goes to, nearest first
 //! (`forward`), and `preview` for a tab the next opened note replaces.
-//! `front` is the pane's tab in front, counted from 0; `focus` the pane
-//! with the keyboard, counted from 0 in the order written.
+//! `front` is the pane's tab in front, counted from 0. The main window's
+//! panes come first; each `window` line then starts a window of its own (a
+//! tab dragged out of the main one), with where it was on screen and its
+//! size (logical pixels: x y width height), and its own tree. `focus` is
+//! the pane with the keyboard, counted from 0 in the order written, across
+//! every window.
 //!
 //! A file from before splits has no `pane` lines: its tabs are one pane,
 //! and its `focus` counts tabs. Lines it doesn't understand are skipped, so
@@ -150,11 +158,23 @@ impl Tree {
     }
 }
 
+/// A window of its own: where it was, its size, its panes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowEntry {
+    /// Its outer top-left corner, if known.
+    pub position: Option<(f32, f32)>,
+    pub size: (f32, f32),
+    pub root: Tree,
+}
+
 /// The panes and which one has the keyboard.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Layout {
+    /// The main window's panes.
     pub root: Tree,
-    /// Index into `root.panes()`.
+    /// The other windows'.
+    pub windows: Vec<WindowEntry>,
+    /// Index into `panes()`.
     pub focus: usize,
 }
 
@@ -162,6 +182,33 @@ pub struct Layout {
 enum Item {
     Split(bool, f32),
     Pane(PaneEntry),
+}
+
+/// The smallest a window is kept at.
+const MIN_WINDOW: (f32, f32) = (320.0, 240.0);
+
+/// The tree from one window's items: one pane holding every tab if they
+/// don't make one (then `true`).
+fn tree_of(items: Vec<Item>) -> (Tree, bool) {
+    let panes: Vec<PaneEntry> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Pane(pane) => Some(pane.clone()),
+            Item::Split(..) => None,
+        })
+        .collect();
+    let mut iter = items.into_iter();
+    match build(&mut iter) {
+        Some(root) if iter.next().is_none() => (root, false),
+        _ => {
+            let mut panes = panes.into_iter();
+            let mut pane = panes.next().unwrap_or_default();
+            for other in panes {
+                pane.tabs.extend(other.tabs);
+            }
+            (Tree::Pane(pane), true)
+        }
+    }
 }
 
 /// The tree from its items, a split before its two sides; `None` if they
@@ -180,7 +227,8 @@ fn build(items: &mut std::vec::IntoIter<Item>) -> Option<Tree> {
 impl Layout {
     /// Reads the file's text.
     pub fn parse(text: &str) -> Self {
-        let mut items: Vec<Item> = Vec::new();
+        // The main window's items, then each other window's.
+        let mut groups: Vec<(Option<WindowEntry>, Vec<Item>)> = vec![(None, Vec::new())];
         let mut focus = 0;
         let mut panes_written = false;
         for line in text.lines() {
@@ -191,6 +239,18 @@ impl Layout {
             }
             let (word, rest) = line.split_once(' ').map_or((line, ""), |(w, r)| (w, r.trim()));
             let rel = (!rest.is_empty()).then(|| rest.to_owned());
+            if word == "window" && !indented {
+                let n: Vec<f32> = rest.split_whitespace().filter_map(|w| w.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+                let (position, size) = match n[..] {
+                    [x, y, w, h] => (Some((x, y)), (w, h)),
+                    [w, h] => (None, (w, h)),
+                    _ => (None, (900.0, 700.0)),
+                };
+                let size = (size.0.max(MIN_WINDOW.0), size.1.max(MIN_WINDOW.1));
+                groups.push((Some(WindowEntry { position, size, root: Tree::default() }), Vec::new()));
+                continue;
+            }
+            let items = &mut groups.last_mut().expect("never empty").1;
             // The pane being read: the last one started.
             let pane = match items.last_mut() {
                 Some(Item::Pane(pane)) => Some(pane),
@@ -236,42 +296,59 @@ impl Layout {
         }
         // Before splits, `focus` counted tabs.
         if !panes_written {
-            if let Some(Item::Pane(pane)) = items.first_mut() {
+            if let Some(Item::Pane(pane)) = groups[0].1.first_mut() {
                 pane.front = focus;
             }
             focus = 0;
         }
-        let panes: Vec<PaneEntry> = items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Pane(pane) => Some(pane.clone()),
-                Item::Split(..) => None,
-            })
-            .collect();
-        let mut iter = items.into_iter();
-        let root = match build(&mut iter) {
-            Some(root) if iter.next().is_none() => root,
-            // Not a tree: every tab in one pane.
-            _ => {
-                let mut panes = panes.into_iter();
-                let mut pane = panes.next().unwrap_or_default();
-                for other in panes {
-                    pane.tabs.extend(other.tabs);
-                }
-                focus = 0;
-                Tree::Pane(pane)
+        let mut groups = groups.into_iter();
+        let (_, main) = groups.next().expect("never empty");
+        let (root, broken) = tree_of(main);
+        let mut windows = Vec::new();
+        let mut any_broken = broken;
+        for (window, items) in groups {
+            // A window with no tabs isn't worth opening.
+            let (tree, broken) = tree_of(items);
+            any_broken |= broken;
+            if tree.panes().iter().all(|p| p.tabs.is_empty()) {
+                any_broken = true;
+                continue;
             }
-        };
-        let mut layout = Layout { root, focus };
+            let mut window = window.expect("only the first group has none");
+            window.root = tree;
+            windows.push(window);
+        }
+        // Panes were merged or dropped: the count `focus` used is off.
+        if any_broken {
+            focus = 0;
+        }
+        let mut layout = Layout { root, windows, focus };
         layout.clamp();
         layout
     }
 
+    /// Every window's panes, the main one's first (what `focus` counts).
+    pub fn panes(&self) -> Vec<&PaneEntry> {
+        let mut panes = self.root.panes();
+        for window in &self.windows {
+            panes.extend(window.root.panes());
+        }
+        panes
+    }
+
+    fn panes_mut(&mut self) -> Vec<&mut PaneEntry> {
+        let mut panes = self.root.panes_mut();
+        for window in &mut self.windows {
+            panes.extend(window.root.panes_mut());
+        }
+        panes
+    }
+
     /// Keeps `front` and `focus` pointing at something.
     fn clamp(&mut self) {
-        let n = self.root.panes().len();
+        let n = self.panes().len();
         self.focus = self.focus.min(n.saturating_sub(1));
-        for pane in self.root.panes_mut() {
+        for pane in self.panes_mut() {
             pane.front = pane.front.min(pane.tabs.len().saturating_sub(1));
         }
     }
@@ -282,6 +359,14 @@ impl Layout {
             return out;
         }
         self.root.write(&mut out);
+        for window in &self.windows {
+            let (w, h) = (window.size.0.round(), window.size.1.round());
+            match window.position {
+                Some((x, y)) => out.push_str(&format!("window {} {} {w} {h}\n", x.round(), y.round())),
+                None => out.push_str(&format!("window {w} {h}\n")),
+            }
+            window.root.write(&mut out);
+        }
         out.push_str(&format!("focus {}\n", self.focus));
         out
     }
@@ -290,7 +375,7 @@ impl Layout {
     /// leave every history. Tabs themselves stay, so `front` still counts
     /// right.
     pub fn retain_existing(&mut self, exists: impl Fn(&str) -> bool) {
-        for pane in self.root.panes_mut() {
+        for pane in self.panes_mut() {
             for tab in &mut pane.tabs {
                 if tab.rel.as_deref().is_some_and(|rel| !exists(rel)) {
                     tab.rel = None;
@@ -361,6 +446,7 @@ mod tests {
                     b: Box::new(pane(vec![], 0, "reading")),
                 }),
             },
+            windows: Vec::new(),
             focus: 2,
         };
         let text = layout.to_text();
@@ -393,7 +479,7 @@ mod tests {
 
     #[test]
     fn skips_what_it_does_not_know() {
-        let text = "# comment\n  back orphan.md\ntab a.md\n  later thing\n  back\nwindow 1 2\ntab b.md\r\n  forward c.md\r\nfocus x\n";
+        let text = "# comment\n  back orphan.md\ntab a.md\n  later thing\n  back\nsidebar 1 2\ntab b.md\r\n  forward c.md\r\nfocus x\n";
         let layout = Layout::parse(text);
         let panes = layout.root.panes();
         assert_eq!(panes.len(), 1);
@@ -425,6 +511,44 @@ mod tests {
     }
 
     #[test]
+    fn windows_round_trip() {
+        let layout = Layout {
+            root: pane(vec![tab("a.md")], 0, "live"),
+            windows: vec![
+                WindowEntry {
+                    position: Some((1400.0, -20.0)),
+                    size: (900.0, 700.0),
+                    root: Tree::Split {
+                        side_by_side: false,
+                        ratio: 0.5,
+                        a: Box::new(pane(vec![tab("b.md")], 0, "source")),
+                        b: Box::new(pane(vec![tab("c.md"), tab("d.md")], 1, "reading")),
+                    },
+                },
+                WindowEntry { position: None, size: (640.0, 480.0), root: pane(vec![tab("e.md")], 0, "live") },
+            ],
+            focus: 2,
+        };
+        let text = layout.to_text();
+        assert!(text.contains("front 0\nwindow 1400 -20 900 700\nsplit stacked 0.5\npane source\n"));
+        assert!(text.contains("window 640 480\npane live\ntab e.md\n"));
+        assert_eq!(Layout::parse(&text), layout);
+        assert_eq!(layout.panes().len(), 4);
+        assert_eq!(layout.panes()[2].tabs[1], tab("d.md"));
+    }
+
+    #[test]
+    fn windows_without_tabs_or_room_are_mended() {
+        let text = "pane live\ntab a.md\nfront 0\nwindow 10 10 50 nope\npane\nwindow 5 6 7 8\npane live\ntab b.md\nfront 0\nfocus 2\n";
+        let layout = Layout::parse(text);
+        // The empty window is dropped (and with it the count `focus` used).
+        assert_eq!(layout.windows.len(), 1);
+        assert_eq!(layout.windows[0].position, Some((5.0, 6.0)));
+        assert_eq!(layout.windows[0].size, MIN_WINDOW);
+        assert_eq!(layout.focus, 0);
+    }
+
+    #[test]
     fn forgets_notes_that_are_gone() {
         let mut layout = Layout {
             root: Tree::Split {
@@ -437,10 +561,11 @@ mod tests {
                 )),
                 b: Box::new(pane(vec![tab("a.md")], 0, "live")),
             },
+            windows: Vec::new(),
             focus: 1,
         };
         layout.retain_existing(|rel| rel != "gone.md");
-        let panes = layout.root.panes();
+        let panes = layout.panes();
         assert_eq!(panes[0].tabs[0], TabEntry { back: vec!["a.md".into()], ..TabEntry::default() });
         assert_eq!(panes[1].tabs[0], tab("a.md"));
         assert_eq!(layout.focus, 1);
@@ -452,7 +577,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(Layout::load(&dir), Layout::default());
-        let layout = Layout { root: pane(vec![tab("a.md"), tab("b.md")], 1, "live"), focus: 0 };
+        let layout = Layout { root: pane(vec![tab("a.md"), tab("b.md")], 1, "live"), windows: Vec::new(), focus: 0 };
         layout.save(&dir).unwrap();
         assert_eq!(Layout::load(&dir), layout);
         assert!(dir.join(".obsessed").join(".gitignore").exists());
