@@ -18,6 +18,8 @@ see every rule because it's drawn on a wire, not hidden in a database.
 - **Light.** One native binary, GPU-drawn with [iced](https://iced.rs), about
   90 MB of memory, and no CPU at all while you're not doing anything.
 
+![A note in Live view: properties, a picture, tasks with custom statuses and crew mentions, the file tree and backlinks](docs/images/live.png)
+
 > Windows 10 and 11 for now. iced runs on macOS and Linux too, but those
 > builds aren't done yet.
 
@@ -142,6 +144,10 @@ All views centre the text in the same column. Each pane has its own view.
 - Tabs, splits and windows (with their places on screen) come back when you
   reopen the vault.
 
+![Three panes: a note on the left, a graph and a shot note stacked on the right](docs/images/splits.png)
+
+<img src="docs/images/window.png" width="450" alt="A tab dragged out into a window of its own, with just a header over its note">
+
 ### Sidebar and file tree
 
 - **Vault menu:** the vault's name with its coloured initial at the
@@ -166,6 +172,8 @@ ignoring case and accents (`équipe` finds `ÉQUIPE`). Up and Down move through
 the matches, Enter or a click opens the note at that line. The first search
 reads every note once (about a second for 10,000 notes); after that it's
 instant and kept up to date.
+
+![Vault search for "lantern": 14 lines in 6 notes, each match highlighted](docs/images/search.png)
 
 ### Links
 
@@ -212,6 +220,8 @@ Any note named `…_nodes.md` (`_nodes.md`, `lighting_nodes.md`; several per
 folder are fine) opens as a graph; the **Graph** button switches between the
 graph and its text.
 
+![A shot graph: animation and rain feed lighting, lighting feeds comp through Wait For Done wires, with the crew's cards along the bottom](docs/images/graph.png)
+
 - Each node is a card with the note's name, folder, tasks and progress. It's
   amber when several notes share the name, and dashed when the note doesn't
   exist yet.
@@ -249,6 +259,8 @@ editor**, Blueprint style:
 - **+ Function** adds a function with several inputs or outputs as a node.
 - Click the function's name at the top of the panel to rename it: every wire,
   card and pin that uses it follows.
+
+![The function editor: Wait For Done's nodes wired together, and the panel with the wire's values and a live value read from the notes](docs/images/function.png)
 
 Every edit undoes with Ctrl+Z. The full node library is in
 [Syntax.md](Syntax.md), section 8.
